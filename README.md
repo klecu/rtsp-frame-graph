@@ -6,7 +6,13 @@ Monitor one RTSP camera, or compare two in a single graph. Each camera uses one 
 
 ## Run on Linux
 
-Use Python 3.12 or later and a graphical desktop session. From the source checkout, create a virtual environment, install the dependencies, and launch the app.
+Use a graphical desktop session. From the source checkout, run the app with uv to install the locked dependencies and launch it.
+
+```sh
+uv run --locked python rtsp_frame_graph.py
+```
+
+For a pip-based setup, use Python 3.12 or later and create a virtual environment.
 
 ```sh
 python -m venv .venv
@@ -42,7 +48,13 @@ Download `RTSP-Frame-Graph-Windows-x64.zip` from the [latest release](https://gi
 
 Run **Windows package** from the repository's **Actions** tab to build a ZIP for download from the run's artifacts. Pushing a version tag such as `v1.1` also builds the ZIP and attaches it to the matching GitHub Release.
 
-To build the ZIP on Windows, use 64-bit Python 3.12 or later and run the following from the source checkout in PowerShell.
+To build the ZIP with the same locked dependencies and x64 Python 3.12 as GitHub Actions, run the following from the source checkout in PowerShell.
+
+```powershell
+uv run --locked --python 3.12 --group windows-build python build_windows.py
+```
+
+For a pip-based build, use 64-bit Python 3.12 or later.
 
 ```powershell
 python -m venv .venv
