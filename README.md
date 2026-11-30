@@ -1,6 +1,6 @@
 # RTSP Frame Graph
 
-Version 1.0
+Version 1.1
 
 Monitor one RTSP camera, or compare two in a single graph. Each camera uses one PyAV connection for both analysis and its optional live preview.
 
@@ -30,7 +30,7 @@ On Linux, these settings are stored outside the checkout in `$XDG_CONFIG_HOME/rt
 
 The controls to the right of Camera B act on both configured camera slots. The graph retains 10 minutes of history and follows the latest 60 seconds by default. Drag horizontally to pan or use the scroll wheel to zoom the time axis. **Back to Live** restores automatic following. You can browse the retained data after stopping both cameras. Starting either camera from that state clears the plot and starts at zero elapsed time.
 
-The bitrate graph uses centered exponential smoothing with up to 2.5 seconds of samples on each side of each point. It trails the live frame-size graph by about 2.5 to 3 seconds. CSV rows use the center time shown on the graph. Use **Start Recording** to save new frame-size and smoothed-bitrate points to a CSV. Each row identifies the camera and graph session. Recording stays enabled across camera stops and starts until you select **Stop Recording** or close the app. **Save Snapshot** exports the current graph to a PNG with both camera summaries and their RTSP URLs. The snapshot excludes login details. The default save location is your Documents folder, when available.
+Use **Bitrate averaging** to choose a 1–30 second window or **Auto (GOV period)**. The default is 5 seconds. Auto uses the median of each camera’s last three measured intervals between I-frames and starts with 5 seconds while it learns the period. With centered exponential smoothing, new bitrate points trail the live frame-size graph by about half the selected window. Changes apply to new points, and the app remembers the setting. CSV rows use the center time shown on the graph. Use **Start Recording** to save new frame-size and smoothed-bitrate points to a CSV. Each row identifies the camera and graph session. Recording stays enabled across camera stops and starts until you select **Stop Recording** or close the app. **Save Snapshot** exports the current graph to a PNG with both camera summaries and their RTSP URLs. The snapshot excludes login details. The default save location is your Documents folder, when available.
 
 ## Codec coverage
 
@@ -38,7 +38,9 @@ Decoding depends on the FFmpeg build linked to PyAV and on how the camera packet
 
 ## Windows bundle
 
-Download `RTSP-Frame-Graph-Windows-x64.zip` from the [v1.0 release](https://github.com/klecu/rtsp-frame-graph/releases/tag/v1.0), extract the entire ZIP, and launch `RTSP Frame Graph.exe`. The bundle includes Python, Qt, and FFmpeg.
+Download `RTSP-Frame-Graph-Windows-x64.zip` from the [latest release](https://github.com/klecu/rtsp-frame-graph/releases/latest), extract the entire ZIP, and launch `RTSP Frame Graph.exe`. The bundle includes Python, Qt, and FFmpeg.
+
+Run **Windows package** from the repository's **Actions** tab to build a ZIP for download from the run's artifacts. Pushing a version tag such as `v1.1` also builds the ZIP and attaches it to the matching GitHub Release.
 
 To build the ZIP on Windows, use 64-bit Python 3.12 or later and run the following from the source checkout in PowerShell.
 

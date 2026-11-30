@@ -1,0 +1,59 @@
+name: Windows package
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Build the portable Windows ZIP
+        run: python build_windows.py
+      - name: Upload the Windows ZIP
+        uses: actions/upload-artifact@v5
+        with:
+          name: RTSP-Frame-Graph-Windows-x64
+          path: dist/RTSP-Frame-Graph-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: RTSP-Frame-Graph-Windows-x64
+      - name: Publish the Windows ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          archive=RTSP-Frame-Graph-Windows-x64.zip
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets[].name'); then
+            if ! grep -Fxq "$archive" <<< "$assets"; then
+              gh release upload "$TAG" "$archive"
+            fi
+          else
+            gh release create "$TAG" "$archive" --verify-tag --generate-notes
+          fi

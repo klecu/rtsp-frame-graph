@@ -2,8 +2,9 @@
 
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from math import ceil, nan
+from math import ceil, isfinite, nan
 from queue import Empty, SimpleQueue
+from statistics import median
 from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
@@ -16,8 +17,8 @@ except ImportError:
 DISPLAY_SECONDS = 60
 HISTORY_SECONDS = 600
 BITRATE_SAMPLE_SECONDS = 0.5
-BITRATE_HALF_LIFE_SECONDS = 2.5
-BITRATE_LOOKAHEAD_SECONDS = 2.5
+DEFAULT_BITRATE_PERIOD = 5
+MAX_MANUAL_BITRATE_PERIOD = 30
 FIRST_FRAME_SECONDS = 15
 FRAME_TIMEOUT = 5
 BACKOFF = (1, 2, 4, 8, 16, 30)
@@ -92,6 +93,8 @@ class FrameRecord:
     when: float
     is_intra: bool
     size: int | None
+    resolution: tuple[int, int]
+    presentation_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,8 @@ class Measurements:
     packets: deque = field(default_factory=deque)
     rate_intervals: deque = field(default_factory=deque)
     pending_rate_centers: deque = field(default_factory=deque)
+    gov_intervals: deque = field(default_factory=lambda: deque(maxlen=3))
+    last_intra: FrameRecord | None = None
     received: int = 0
     last_rate_sample: float | None = None
     frame_count: int = 0
@@ -131,12 +136,25 @@ class Measurements:
         self.last_frame = record.when
         self.frame_count += 1
         self.intra_count += record.is_intra
+        if record.is_intra:
+            self.add_intra_frame(record)
         if record.size is None:
             self.unknown_sizes += 1
         else:
             self.frames.append((record.when, record.size / 1024))
 
-    def sample(self, now):
+    def add_intra_frame(self, record):
+        previous, self.last_intra = self.last_intra, record
+        if previous is None:
+            return
+        if record.presentation_time is not None and previous.presentation_time is not None:
+            period = record.presentation_time - previous.presentation_time
+        else:
+            period = record.when - previous.when
+        if isfinite(period) and 0 < period <= HISTORY_SECONDS:
+            self.gov_intervals.append(period)
+
+    def sample(self, now, period=DEFAULT_BITRATE_PERIOD):
         cutoff = now - HISTORY_SECONDS
         for history in (self.frames, self.rates):
             while history and history[0][0] < cutoff:
@@ -155,29 +173,35 @@ class Measurements:
         self.pending_rate_centers.append(self.last_rate_sample + elapsed / 2)
         self.last_rate_sample = now
 
+        if period is None:
+            period = median(self.gov_intervals) if self.gov_intervals else DEFAULT_BITRATE_PERIOD
+        half_window = period / 2
         ready = []
-        latest_center = min(now, self.last_frame) - BITRATE_LOOKAHEAD_SECONDS
+        latest_center = min(now, self.last_frame) - half_window
         while self.pending_rate_centers and self.pending_rate_centers[0] <= latest_center:
             center = self.pending_rate_centers.popleft()
-            self.rate = self.centered_rate(center)
+            self.rate = self.centered_rate(center, half_window)
             ready.append((center, self.rate))
+        # Keep enough past intervals if the remaining centers use a larger window.
+        next_center = self.pending_rate_centers[0] if self.pending_rate_centers else now
+        cutoff = next_center - HISTORY_SECONDS / 2
+        while self.rate_intervals and self.rate_intervals[0][1] <= cutoff:
+            self.rate_intervals.popleft()
         self.rates.extend(ready)
         return ready
 
-    def centered_rate(self, center):
-        left = center - BITRATE_LOOKAHEAD_SECONDS
-        right = center + BITRATE_LOOKAHEAD_SECONDS
-        while self.rate_intervals and self.rate_intervals[0][1] <= left:
-            self.rate_intervals.popleft()
+    def centered_rate(self, center, half_window):
         weighted_rate = total_weight = 0
         # Subtract the edge weight so an interval fades out at the window boundary.
-        edge_weight = 2 ** (-BITRATE_LOOKAHEAD_SECONDS / BITRATE_HALF_LIFE_SECONDS)
-        for start, end, rate in self.rate_intervals:
-            if start >= right:
+        for start, end, rate in reversed(self.rate_intervals):
+            start, end = start - center, end - center
+            if end <= -half_window:
                 break
-            start, end = max(start, left), min(end, right)
-            distance = abs((start + end) / 2 - center)
-            weight = (2 ** (-distance / BITRATE_HALF_LIFE_SECONDS) - edge_weight) * (end - start)
+            if start >= half_window:
+                continue
+            start, end = max(start, -half_window), min(end, half_window)
+            distance = abs((start + end) / 2)
+            weight = (2 ** (-distance / half_window) - 0.5) * (end - start)
             total_weight += weight
             weighted_rate += weight * rate
         return weighted_rate / total_weight
@@ -192,14 +216,17 @@ class Measurements:
         self.packets.clear()
         self.rate_intervals.clear()
         self.pending_rate_centers.clear()
+        self.gov_intervals.clear()
+        self.last_intra = None
         self.last_rate_sample = None
 
 
 class LatestFrame:
     """A single-frame mailbox for one connection, read by the renderer."""
 
-    def __init__(self):
+    def __init__(self, *, one_shot=False):
         self.lock = Lock()
+        self.one_shot = one_shot
         self.subscribed = False
         self.frame = None
 
@@ -213,6 +240,8 @@ class LatestFrame:
         with self.lock:
             if self.subscribed:
                 self.frame = frame
+                if self.one_shot:
+                    self.subscribed = False
 
     def take(self):
         with self.lock:
@@ -243,6 +272,8 @@ class CaptureAttempt:
         self.events = SimpleQueue()
         self.preview = LatestFrame()
         self.preview.subscribe(preview)
+        self.thumbnail = LatestFrame(one_shot=True)
+        self.thumbnail.subscribe(True)
         self.cancel = Event()
         self.thread = Thread(target=self.run, args=(url,), name="RTSP capture")
         self.thread.start()
@@ -266,6 +297,7 @@ class CaptureAttempt:
             failure = av_failure(error)
         finally:
             self.preview.subscribe(False)
+            self.thumbnail.subscribe(False)
             self.events.put(failure)
 
     def read(self, source, stream):
@@ -298,8 +330,12 @@ class CaptureAttempt:
                     packet_size, pts = origin
                     if frame.pts == pts:
                         size = packet_size
-                self.events.put(FrameRecord(monotonic(), frame.pict_type == 1, size))
+                is_intra = frame.pict_type == 1
+                self.events.put(FrameRecord(monotonic(), is_intra, size,
+                                            (frame.width, frame.height),
+                                            frame.time if is_intra else None))
                 self.preview.offer(frame)
+                self.thumbnail.offer(frame)
 
 
 class Camera:
@@ -309,6 +345,7 @@ class Camera:
         self.measurements = Measurements()
         self.status = "Idle"
         self.codec = None
+        self.resolution = None
         self.enabled = False
         self.attempt = None
         self.url = None
@@ -336,6 +373,7 @@ class Camera:
         self.status = (f"Reconnecting · attempt {self.retry_number}"
                        if self.retry_number else "Connecting")
         self.codec = None
+        self.resolution = None
         self.deadline = now + FIRST_FRAME_SECONDS
         self.attempt = CaptureAttempt(self.url, self.wants_preview)
 
@@ -360,6 +398,7 @@ class Camera:
         self.action = action
         if self.attempt:
             self.attempt.preview.subscribe(False)
+            self.attempt.thumbnail.subscribe(False)
             self.attempt.cancel.set()
         self.measurements.end_segment()
         if action == "stop":
@@ -407,6 +446,7 @@ class Camera:
                     self.measurements.add_packet(event)
                 elif event.when < self.deadline:
                     self.measurements.add_frame(event)
+                    self.resolution = event.resolution
                     if on_frame is not None and event.size is not None:
                         on_frame(event)
                     self.deadline = event.when + FRAME_TIMEOUT

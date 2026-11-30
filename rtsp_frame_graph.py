@@ -18,14 +18,14 @@ from PySide6 import __version__ as pyside_version
 from PySide6.QtCore import QEvent, QRectF, QSettings, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFormLayout, QGraphicsPixmapItem, QGraphicsScene,
+    QApplication, QComboBox, QFileDialog, QFormLayout, QGraphicsItem, QGraphicsPixmapItem, QGraphicsScene,
     QGraphicsView, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QPushButton, QVBoxLayout, QWidget,
+    QPushButton, QStackedLayout, QStyle, QToolButton, QVBoxLayout, QWidget,
 )
 
-from capture import (BITRATE_LOOKAHEAD_SECONDS, BITRATE_SAMPLE_SECONDS, Camera,
-                     ConnectionInputError, DISPLAY_SECONDS, HISTORY_SECONDS, av, camera_url,
-                     remembered_login)
+from capture import (BITRATE_SAMPLE_SECONDS, DEFAULT_BITRATE_PERIOD, MAX_MANUAL_BITRATE_PERIOD,
+                     Camera, ConnectionInputError, DISPLAY_SECONDS, HISTORY_SECONDS, av,
+                     camera_url, remembered_login)
 from graph_exports import GraphRecording, save_graph_snapshot
 
 CAMERAS = ("Camera A", "Camera B")
@@ -34,13 +34,14 @@ CODEC_LABELS = {"h264": "H.264", "hevc": "H.265", "av1": "AV1"}
 
 
 class ImageConverter:
-    """Convert only the most recent preview frame away from the GUI thread."""
+    """Convert the most recent submitted frame away from the GUI thread."""
 
-    def __init__(self):
+    def __init__(self, size=None):
         self.condition = Condition()
         self.pending = self.result = None
         self.closed = False
-        self.thread = Thread(target=self.run, name="Preview conversion")
+        self.size = size
+        self.thread = Thread(target=self.run, name="Video image conversion")
         self.thread.start()
 
     def submit(self, attempt, frame):
@@ -60,6 +61,7 @@ class ImageConverter:
             self.condition.notify()
 
     def run(self):
+        reformatter = av.video.reformatter.VideoReformatter() if self.size is not None else None
         while True:
             with self.condition:
                 self.condition.wait_for(lambda: self.closed or self.pending is not None)
@@ -67,13 +69,111 @@ class ImageConverter:
                     return
                 (attempt, frame), self.pending = self.pending, None
             try:
-                pixels = frame.to_ndarray(format="rgba")
+                if reformatter is not None:
+                    width, height = self.size
+                    scale = min(width / frame.width, height / frame.height)
+                    scaled = reformatter.reformat(
+                        frame, width=max(1, round(frame.width * scale)),
+                        height=max(1, round(frame.height * scale)), format="rgba")
+                    pixels = scaled.to_ndarray()
+                else:
+                    pixels = frame.to_ndarray(format="rgba")
                 result = (attempt, pixels, "")
             except (av.FFmpegError, ValueError):
                 result = (attempt, None, "Could not convert the decoded frame")
             with self.condition:
                 if not self.closed:
                     self.result = result
+
+
+class CameraThumbnail(QWidget):
+    popout_requested = Signal()
+
+    def __init__(self, camera):
+        super().__init__()
+        self.camera = camera
+        self.converter = None
+        self.hovered = False
+        self.setFixedSize(144, 81)
+        self.setAccessibleName("Camera thumbnail")
+        self.image = QLabel("No thumbnail", alignment=Qt.AlignmentFlag.AlignCenter)
+        self.image.setStyleSheet("background: #171a1f; color: #dce3ec; border-radius: 3px;")
+
+        self.actions = QWidget()
+        buttons = QHBoxLayout(self.actions)
+        buttons.setContentsMargins(4, 4, 4, 4)
+        buttons.setSpacing(4)
+        buttons.addStretch()
+        self.refresh_button = QToolButton(toolTip="Refresh thumbnail", accessibleName="Refresh thumbnail")
+        self.refresh_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
+        self.refresh_button.clicked.connect(self.request_frame)
+        self.popout_button = QToolButton(text="↗", toolTip="Open live view", accessibleName="Open live view")
+        self.popout_button.clicked.connect(self.popout_requested.emit)
+        for button in (self.refresh_button, self.popout_button):
+            button.setFixedSize(28, 26)
+            buttons.addWidget(button, alignment=Qt.AlignmentFlag.AlignBottom)
+
+        layers = QStackedLayout(self)
+        layers.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        layers.addWidget(self.image)
+        layers.addWidget(self.actions)
+        layers.setCurrentWidget(self.actions)
+        self.actions.hide()
+        QApplication.instance().focusChanged.connect(self.update_actions)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.hovered = True
+        self.update_actions()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.hovered = False
+        self.update_actions()
+
+    def update_actions(self):
+        focus = QApplication.focusWidget()
+        self.actions.setVisible(self.popout_button.isEnabled() and (
+            self.hovered or focus is self or (focus is not None and self.isAncestorOf(focus))))
+
+    def request_frame(self):
+        if self.camera.status == "Live" and self.camera.attempt is not None:
+            self.camera.attempt.thumbnail.subscribe(True)
+
+    def refresh(self):
+        attempt = self.camera.attempt if self.camera.status == "Live" else None
+        self.refresh_button.setEnabled(attempt is not None)
+        self.popout_button.setEnabled(self.camera.enabled)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus if self.camera.enabled else Qt.FocusPolicy.NoFocus)
+        self.update_actions()
+        if attempt is None:
+            return
+        frame = attempt.thumbnail.take()
+        if frame is not None:
+            if self.converter is None:
+                self.converter = ImageConverter((2 * self.width(), 2 * self.height()))
+            self.converter.submit(attempt, frame)
+        if self.converter is None:
+            return
+        result = self.converter.take()
+        if result is None or result[0] is not attempt:
+            return
+        _, pixels, error = result
+        self.image.setToolTip(error)
+        if not error:
+            height, width, _ = pixels.shape
+            image = QImage(pixels.data, width, height, pixels.strides[0], QImage.Format.Format_RGBA8888)
+            pixmap = QPixmap.fromImage(image)
+            pixmap.setDevicePixelRatio(2)
+            self.image.setPixmap(pixmap)
+
+    def clear(self):
+        self.image.setText("No thumbnail")
+        self.image.setToolTip("")
+
+    def close_converter(self):
+        if self.converter is not None:
+            self.converter.close()
 
 
 class VideoViewport(QGraphicsView):
@@ -226,10 +326,12 @@ class FrameSizeAxis(pg.AxisItem):
 
 class ComparisonGraph(pg.PlotWidget):
     following_changed = Signal(bool)
+    visible_bitrates_updated = Signal(tuple)
 
     def __init__(self):
         super().__init__(axisItems={"left": FrameSizeAxis("left")})
         self.following_live = True
+        self.scrolling_live = False
         self.plot_origin = None
         self.elapsed = 0
         self.measurements = []
@@ -244,7 +346,7 @@ class ComparisonGraph(pg.PlotWidget):
         # The curve is in Mbps. Scale the axis to bps before applying SI prefixes.
         bitrate_axis = plot.getAxis("right")
         bitrate_axis.setScale(1_000_000)
-        plot.setLabel("right", f"Centered bitrate ({BITRATE_LOOKAHEAD_SECONDS:g} s lookahead)", units="bps")
+        plot.setLabel("right", "Smoothed bitrate", units="bps")
         for side in ("left", "right", "bottom"):
             axis = plot.getAxis(side)
             axis.setTextPen("#d0d7e0" if self.use_dark else "#334151")
@@ -277,6 +379,9 @@ class ComparisonGraph(pg.PlotWidget):
             extrema = pg.ScatterPlotItem(size=3, pen=None, brush=pg.mkBrush(color))
             rate = pg.PlotCurveItem(pen=pg.mkPen(color, width=2), connect="finite",
                                     name=f"{name} bitrate")
+            # Live scrolling translates these curves between data refreshes.
+            impulses.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+            rate.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
             plot.addItem(impulses)
             plot.addItem(extrema)
             self.bitrate.addItem(rate)
@@ -287,7 +392,7 @@ class ComparisonGraph(pg.PlotWidget):
         self.draw_timer = QTimer(self, interval=0, singleShot=True)
         self.draw_timer.timeout.connect(self.draw_visible)
         plot.vb.sigRangeChangedManually.connect(self.pause_following)
-        plot.vb.sigXRangeChanged.connect(self.schedule_draw)
+        plot.vb.sigXRangeChanged.connect(self.schedule_range_draw)
         plot.vb.sigResized.connect(self.schedule_draw)
         self.update_plot(None, None, [])
 
@@ -296,19 +401,25 @@ class ComparisonGraph(pg.PlotWidget):
         self.bitrate.setGeometry(view.sceneBoundingRect())
         self.bitrate.linkedViewChanged(view, pg.ViewBox.XAxis)
 
-    def update_plot(self, origin, now, measurements):
+    def update_plot(self, origin, now, measurements, *, active=False):
         new_session = origin != self.plot_origin
         self.plot_origin = origin
         self.elapsed = max(0, now - origin) if origin is not None else 0
         self.measurements = measurements
         view = self.getPlotItem().vb
+        # Leave room to move the live edge before the next data refresh.
+        latest = self.elapsed + BITRATE_SAMPLE_SECONDS if active else self.elapsed
         view.setLimits(xMin=max(0, self.elapsed - HISTORY_SECONDS),
-                       xMax=max(DISPLAY_SECONDS, self.elapsed))
+                       xMax=max(DISPLAY_SECONDS, latest))
         if new_session:
             self.set_following(True)
         if self.following_live:
-            self.show_live_range()
+            self.show_live_range(self.elapsed)
         self.draw_visible()
+
+    def schedule_range_draw(self):
+        if not self.scrolling_live:
+            self.schedule_draw()
 
     def schedule_draw(self):
         self.draw_timer.start()
@@ -324,11 +435,24 @@ class ComparisonGraph(pg.PlotWidget):
 
     def back_to_live(self):
         self.set_following(True)
-        self.show_live_range()
+        self.show_live_range(self.elapsed)
         self.draw_visible()
 
-    def show_live_range(self):
-        right = max(DISPLAY_SECONDS, self.elapsed)
+    def scroll_live(self, now):
+        if not self.following_live or self.plot_origin is None:
+            return
+        elapsed = now - self.plot_origin
+        if elapsed <= DISPLAY_SECONDS:
+            return
+        self.scrolling_live = True
+        try:
+            # The linked axes still receive the range change and move existing curves.
+            self.show_live_range(elapsed)
+        finally:
+            self.scrolling_live = False
+
+    def show_live_range(self, elapsed):
+        right = max(DISPLAY_SECONDS, elapsed)
         self.setXRange(right - DISPLAY_SECONDS, right, padding=0)
 
     @staticmethod
@@ -339,20 +463,42 @@ class ComparisonGraph(pg.PlotWidget):
             first, last = max(0, first - 1), min(len(history), last + 1)
         return np.asarray(list(islice(history, first, last))).reshape(-1, 2).T
 
+    @staticmethod
+    def average_visible_bitrate(times, rates, left, right):
+        """Average the visible line segments by duration, excluding gaps."""
+        finite = np.isfinite(rates)
+        starts = np.maximum(times[:-1], left)
+        ends = np.minimum(times[1:], right)
+        visible = finite[:-1] & finite[1:] & (ends > starts)
+        if visible.any():
+            widths = ends[visible] - starts[visible]
+            offsets = starts[visible] - times[:-1][visible] + widths / 2
+            start_rates = rates[:-1][visible]
+            end_rates = rates[1:][visible]
+            # A linear segment's mean is its value at the clipped midpoint.
+            fractions = offsets / np.diff(times)[visible]
+            midpoint_rates = start_rates + (end_rates - start_rates) * fractions
+            return float(np.average(midpoint_rates, weights=widths))
+
+        visible_rates = rates[finite & (times >= left) & (times <= right)]
+        return float(visible_rates.mean()) if visible_rates.size else None
+
     def draw_visible(self):
         self.draw_timer.stop()
         view = self.getPlotItem().vb
         left, right = view.viewRange()[0]
         columns = max(1, int(view.width()))
         origin = self.plot_origin or 0
+        start, end = origin + left, origin + right
         max_frame = max_rate = 0
+        average_bitrates = []
         for stats, impulses, extrema, line in zip(self.measurements, self.frame_series,
                                                   self.frame_extrema, self.rate_series):
-            times, sizes = self.points_between(stats.frames, origin + left, origin + right)
+            times, sizes = self.points_between(stats.frames, start, end)
             times = times - origin
             if sizes.size:
                 max_frame = max(max_frame, float(sizes.max()))
-                if right - left > DISPLAY_SECONDS and sizes.size > columns:
+                if not self.following_live and right - left > DISPLAY_SECONDS and sizes.size > columns:
                     # Mark the extremes without filling the zoomed-out chart with impulses.
                     pixels = np.minimum(((times - left) / (right - left) * columns).astype(int),
                                         columns - 1)
@@ -371,8 +517,8 @@ class ComparisonGraph(pg.PlotWidget):
             else:
                 impulses.setData([], [])
                 extrema.setData([], [])
-            times, rates = self.points_between(stats.rates, origin + left, origin + right,
-                                               neighbors=True)
+            times, rates = self.points_between(stats.rates, start, end, neighbors=True)
+            average_bitrates.append(self.average_visible_bitrate(times, rates, start, end))
             if rates.size:
                 line.setData(times - origin, rates)
                 valid_rates = rates[np.isfinite(rates)]
@@ -382,6 +528,7 @@ class ComparisonGraph(pg.PlotWidget):
                 line.setData([], [])
         self.setYRange(0, np.sqrt(max_frame) * 1.06 or 1, padding=0)
         self.bitrate.setYRange(0, max_rate * 1.06 or 1, padding=0)
+        self.visible_bitrates_updated.emit(tuple(average_bitrates))
 
 
 class CameraPanel(QGroupBox):
@@ -426,12 +573,19 @@ class CameraPanel(QGroupBox):
         self.field_error = QLabel()
         self.field_error.setWordWrap(True)
         self.field_error.hide()
+        info = QVBoxLayout()
+        info.addLayout(controls)
+        info.addWidget(self.status)
+        info.addWidget(self.summary)
+        row = QHBoxLayout()
+        row.addLayout(info, 1)
+        self.thumbnail = CameraThumbnail(self.camera)
+        self.thumbnail.popout_requested.connect(self.open_preview)
+        row.addWidget(self.thumbnail, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.field_error)
-        layout.addLayout(controls)
-        layout.addWidget(self.status)
-        layout.addWidget(self.summary)
+        layout.addLayout(row)
         self.refresh()
 
     def clear_error(self):
@@ -455,8 +609,10 @@ class CameraPanel(QGroupBox):
         self.window.begin_graph_session(now)
         self.unsaved_login = remembered_login(url)
         self.capture_address = self.unsaved_login[0]
+        self.thumbnail.clear()
         self.camera.start(url, now)
         self.refresh()
+        self.refresh_summary(None)
 
     def stop(self):
         if self.preview is not None:
@@ -498,23 +654,29 @@ class CameraPanel(QGroupBox):
         self.stop_button.setEnabled(self.camera.enabled)
         self.restart_button.setEnabled(self.camera.enabled and self.camera.action != "restart")
         self.preview_button.setEnabled(self.camera.enabled)
+        self.thumbnail.refresh()
         status = self.camera.status
         if status == "Live" and self.camera.codec:
             codec = self.camera.codec
             status = f"Live · {CODEC_LABELS.get(codec, codec.upper())}"
+            if self.camera.resolution is not None:
+                width, height = self.camera.resolution
+                status += f" · {width} × {height}"
         if self.status.text() != status:
             self.status.setText(status)
 
-    def refresh_summary(self):
+    def refresh_summary(self, average_bitrate):
         stats = self.camera.measurements
-        bitrate = "Buffering…" if self.camera.status == "Live" else "—"
-        if stats.rate is not None:
-            bitrate = f"{stats.rate:.3f} Mb/s"
+        bitrate = "—"
+        if average_bitrate is not None:
+            bitrate = f"{average_bitrate:.3f} Mb/s"
+        elif self.camera.status == "Live" and stats.rate is None:
+            bitrate = "Buffering…"
         fps = f"{stats.frame_count / stats.active_seconds:.2f}" if stats.active_seconds >= 1 else "—"
         megabytes = stats.received / 1_000_000
         overall = f"{megabytes * 8 / stats.active_seconds:.3f}" if stats.active_seconds > 0 else "—"
         summary = (
-            f"Centered bitrate  {bitrate}  ·  Avg FPS  {fps}\n"
+            f"Avg visible bitrate  {bitrate}  ·  Avg FPS  {fps}\n"
             f"Frames  {stats.frame_count:,}  ·  I-frames  {stats.intra_count:,}\n"
             f"MBs received  {megabytes:,.3f} ({overall} Mbps overall)"
         )
@@ -551,6 +713,8 @@ class MainWindow(QMainWindow):
             CameraPanel(self, slot, name, camera, colors[0 if self.graph.use_dark else 1])
             for slot, name, camera, colors in zip(("a", "b"), CAMERAS, self.cameras, COLORS, strict=True)
         ]
+        self.graph.visible_bitrates_updated.connect(self.refresh_summaries)
+        self.graph.update_plot(None, None, [camera.measurements for camera in self.cameras])
         controls = QHBoxLayout()
         for panel in self.panels:
             controls.addWidget(panel, 1)
@@ -572,6 +736,25 @@ class MainWindow(QMainWindow):
         self.live_button.clicked.connect(self.graph.back_to_live)
         self.graph.following_changed.connect(lambda following: self.live_button.setEnabled(not following))
         exports.addWidget(self.live_button)
+        self.bitrate_period = QComboBox()
+        self.bitrate_period.addItem("Auto (GOV period)", None)
+        for seconds in range(1, MAX_MANUAL_BITRATE_PERIOD + 1):
+            self.bitrate_period.addItem(f"{seconds} s", seconds)
+        saved_period = self.settings.value("graph/bitratePeriod", str(DEFAULT_BITRATE_PERIOD), type=str)
+        period_index = (0 if saved_period == "auto"
+                        else self.bitrate_period.findText(f"{saved_period} s"))
+        if period_index < 0:
+            period_index = self.bitrate_period.findData(DEFAULT_BITRATE_PERIOD)
+        self.bitrate_period.setCurrentIndex(period_index)
+        self.bitrate_period.currentIndexChanged.connect(self.save_bitrate_period)
+        bitrate_label = QLabel("Bitrate averaging")
+        bitrate_label.setBuddy(self.bitrate_period)
+        self.bitrate_period.setAccessibleName(bitrate_label.text())
+        self.bitrate_period.setToolTip(
+            "Set the full smoothing window for new bitrate points. Auto follows each camera’s "
+            "interval between I-frames and uses 5 s until a period is measured.")
+        exports.addWidget(bitrate_label)
+        exports.addWidget(self.bitrate_period)
         exports.addStretch()
         self.record_button = QPushButton("Start Recording…")
         self.record_button.clicked.connect(self.toggle_recording)
@@ -656,6 +839,7 @@ class MainWindow(QMainWindow):
         path = self.export_path("Save graph snapshot", "PNG images (*.png)", "png")
         if path is None:
             return
+        self.graph.draw_visible()
         try:
             save_graph_snapshot(path, self.graph, [panel.snapshot_details() for panel in self.panels])
         except OSError as error:
@@ -670,6 +854,14 @@ class MainWindow(QMainWindow):
     def run_group_action(self, targets):
         for button in self.available_group_targets(targets):
             button.click()
+
+    def refresh_summaries(self, average_bitrates):
+        for panel, average_bitrate in zip(self.panels, average_bitrates, strict=True):
+            panel.refresh_summary(average_bitrate)
+
+    def save_bitrate_period(self):
+        period = self.bitrate_period.currentData()
+        self.settings.setValue("graph/bitratePeriod", "auto" if period is None else period)
 
     def tick(self):
         now = monotonic()
@@ -687,21 +879,21 @@ class MainWindow(QMainWindow):
             return
         active = any(camera.enabled for camera in self.cameras)
         if now >= self.next_plot or (self.graph_running and not active):
-            measurements = [camera.measurements for camera in self.cameras]
-            redraw = active or self.graph_running
-            for panel, stats in zip(self.panels, measurements, strict=True):
-                if redraw:
-                    for timestamp, rate in stats.sample(now):
+            if active or self.graph_running:
+                measurements = [camera.measurements for camera in self.cameras]
+                period = self.bitrate_period.currentData()
+                for panel, stats in zip(self.panels, measurements, strict=True):
+                    for timestamp, rate in stats.sample(now, period):
                         self.record_point(panel.name, timestamp, bitrate=rate)
-                panel.refresh_summary()
-            if redraw:
-                self.graph.update_plot(self.origin, now, measurements)
+                self.graph.update_plot(self.origin, now, measurements, active=active)
             if self.recording is not None:
                 try:
                     self.recording.file.flush()
                 except OSError as error:
                     self.stop_recording(error)
             self.next_plot = now + BITRATE_SAMPLE_SECONDS
+        elif active and self.isVisible() and not self.isMinimized():
+            self.graph.scroll_live(now)
         self.graph_running = active
 
     def closeEvent(self, event):
@@ -711,6 +903,7 @@ class MainWindow(QMainWindow):
             self.stop_recording()
             for panel in self.panels:
                 panel.stop()
+                panel.thumbnail.close_converter()
         if any(camera.attempt is not None for camera in self.cameras):
             event.ignore()
         else:
