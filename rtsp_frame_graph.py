@@ -18,7 +18,7 @@ from PySide6 import __version__ as pyside_version
 from PySide6.QtCore import QEvent, QRectF, QSettings, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFormLayout, QGraphicsItem, QGraphicsPixmapItem, QGraphicsScene,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGraphicsItem, QGraphicsPixmapItem, QGraphicsScene,
     QGraphicsView, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QPushButton, QStackedLayout, QStyle, QToolButton, QVBoxLayout, QWidget,
 )
@@ -367,7 +367,9 @@ class ComparisonGraph(pg.PlotWidget):
         self.align_axes()
         self.frame_series = []
         self.frame_extrema = []
+        self.metadata_series = []
         self.rate_series = []
+        self.include_metadata = [False] * len(CAMERAS)
         self.legend = plot.addLegend(offset=(12, 12),
                                      labelTextColor="#dce3ec" if self.use_dark else "#253548")
         for name, variants in zip(CAMERAS, COLORS, strict=True):
@@ -377,6 +379,11 @@ class ComparisonGraph(pg.PlotWidget):
             impulses = pg.PlotCurveItem(pen=pg.mkPen(frame_pen), connect="pairs",
                                         name=f"{name} frame size")
             extrema = pg.ScatterPlotItem(size=3, pen=None, brush=pg.mkBrush(color))
+            metadata_brush = QColor(color)
+            metadata_brush.setAlpha(100)
+            bars = pg.BarGraphItem(x=[], height=[], width=0, pen=None, brush=metadata_brush)
+            bars.setZValue(-1)
+            bars.hide()
             rate = pg.PlotCurveItem(pen=pg.mkPen(color, width=2), connect="finite",
                                     name=f"{name} bitrate")
             # Live scrolling translates these curves between data refreshes.
@@ -384,10 +391,12 @@ class ComparisonGraph(pg.PlotWidget):
             rate.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
             plot.addItem(impulses)
             plot.addItem(extrema)
+            plot.addItem(bars)
             self.bitrate.addItem(rate)
             self.legend.addItem(rate, rate.name())
             self.frame_series.append(impulses)
             self.frame_extrema.append(extrema)
+            self.metadata_series.append(bars)
             self.rate_series.append(rate)
         self.draw_timer = QTimer(self, interval=0, singleShot=True)
         self.draw_timer.timeout.connect(self.draw_visible)
@@ -395,6 +404,21 @@ class ComparisonGraph(pg.PlotWidget):
         plot.vb.sigXRangeChanged.connect(self.schedule_range_draw)
         plot.vb.sigResized.connect(self.schedule_draw)
         self.update_plot(None, None, [])
+
+    def set_include_metadata(self, index, enabled):
+        if self.include_metadata[index] == enabled:
+            return
+        self.include_metadata[index] = enabled
+        name, bars, rate = CAMERAS[index], self.metadata_series[index], self.rate_series[index]
+        bars.setVisible(enabled)
+        if enabled:
+            self.legend.addItem(bars, f"{name} metadata")
+        else:
+            self.legend.removeItem(bars)
+        self.legend.getLabel(rate).setText(f"{name} video + metadata bitrate" if enabled else rate.name())
+        label = "Frame / metadata packet size" if any(self.include_metadata) else "Encoded frame size"
+        self.getPlotItem().setLabel("left", f"{label} (square-root scale)", units="KiB")
+        self.schedule_draw()
 
     def align_axes(self):
         view = self.getPlotItem().vb
@@ -492,8 +516,10 @@ class ComparisonGraph(pg.PlotWidget):
         start, end = origin + left, origin + right
         max_frame = max_rate = 0
         average_bitrates = []
-        for stats, impulses, extrema, line in zip(self.measurements, self.frame_series,
-                                                  self.frame_extrema, self.rate_series):
+        for index, stats in enumerate(self.measurements):
+            impulses, extrema = self.frame_series[index], self.frame_extrema[index]
+            bars, line = self.metadata_series[index], self.rate_series[index]
+            include_metadata = self.include_metadata[index]
             times, sizes = self.points_between(stats.frames, start, end)
             times = times - origin
             if sizes.size:
@@ -517,7 +543,20 @@ class ComparisonGraph(pg.PlotWidget):
             else:
                 impulses.setData([], [])
                 extrema.setData([], [])
-            times, rates = self.points_between(stats.rates, start, end, neighbors=True)
+            if include_metadata:
+                times, sizes = self.points_between(stats.metadata_sizes, start, end)
+                times = times - origin
+                column_width = (right - left) / columns
+                if sizes.size:
+                    max_frame = max(max_frame, float(sizes.max()))
+                    if sizes.size > columns:
+                        pixels = np.minimum(((times - left) / column_width).astype(int), columns - 1)
+                        starts = np.r_[0, np.flatnonzero(np.diff(pixels)) + 1]
+                        sizes = np.maximum.reduceat(sizes, starts)
+                        times = left + (pixels[starts] + 0.5) * column_width
+                bars.setOpts(x=times, height=np.sqrt(sizes), width=2 * column_width)
+            history = stats.combined_rates if include_metadata else stats.rates
+            times, rates = self.points_between(history, start, end, neighbors=True)
             average_bitrates.append(self.average_visible_bitrate(times, rates, start, end))
             if rates.size:
                 line.setData(times - origin, rates)
@@ -559,6 +598,10 @@ class CameraPanel(QGroupBox):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.include_metadata = QCheckBox("Include metadata")
+        self.include_metadata.setChecked(
+            window.settings.value(f"{self.settings_key}/includeMetadata", False, type=bool))
+        self.include_metadata.setToolTip("Show metadata packet sizes and add their payload to bitrate.")
         controls = QHBoxLayout()
         self.start_button = QPushButton("Start")
         self.stop_button = QPushButton("Stop")
@@ -575,6 +618,7 @@ class CameraPanel(QGroupBox):
         self.field_error.hide()
         info = QVBoxLayout()
         info.addLayout(controls)
+        info.addWidget(self.include_metadata)
         info.addWidget(self.status)
         info.addWidget(self.summary)
         row = QHBoxLayout()
@@ -682,6 +726,12 @@ class CameraPanel(QGroupBox):
         )
         if stats.unknown_sizes:
             summary += f"\nFrame sizes unavailable for {stats.unknown_sizes:,} frames"
+        if self.include_metadata.isChecked() and stats.has_metadata:
+            metadata_mb = stats.metadata_received / 1_000_000
+            summary += (f"\nMetadata  {metadata_mb:,.3f} MB"
+                        f"  ·  Video + metadata  {megabytes + metadata_mb:,.3f} MB")
+        elif self.include_metadata.isChecked() and stats.frame_count:
+            summary += "\nNo metadata track detected"
         self.summary.setText(summary)
 
     def snapshot_details(self):
@@ -714,6 +764,10 @@ class MainWindow(QMainWindow):
             for slot, name, camera, colors in zip(("a", "b"), CAMERAS, self.cameras, COLORS, strict=True)
         ]
         self.graph.visible_bitrates_updated.connect(self.refresh_summaries)
+        for index, panel in enumerate(self.panels):
+            self.graph.set_include_metadata(index, panel.include_metadata.isChecked())
+            panel.include_metadata.toggled.connect(
+                lambda enabled, index=index: self.set_include_metadata(index, enabled))
         self.graph.update_plot(None, None, [camera.measurements for camera in self.cameras])
         controls = QHBoxLayout()
         for panel in self.panels:
@@ -782,8 +836,8 @@ class MainWindow(QMainWindow):
         self.next_plot = 0
         measurements = [camera.measurements for camera in self.cameras]
         for stats in measurements:
-            stats.frames.clear()
-            stats.rates.clear()
+            for history in (stats.frames, stats.rates, stats.metadata_sizes, stats.combined_rates):
+                history.clear()
         self.graph.update_plot(now, now, measurements)
 
     def export_path(self, title, label, suffix):
@@ -826,12 +880,14 @@ class MainWindow(QMainWindow):
         message = f"Graph recording stopped: {error}" if error else "Graph recording saved."
         self.statusBar().showMessage(message, 8000)
 
-    def record_point(self, camera, when, *, frame_size=None, bitrate=None):
+    def record_point(self, camera, when, *, frame_size=None, bitrate=None,
+                     metadata_size=None, combined_bitrate=None):
         recording = self.recording
         if recording is None or self.origin is None or when < max(self.origin, recording.started):
             return
         try:
-            recording.write(self.graph_session, camera, when - self.origin, frame_size, bitrate)
+            recording.write(self.graph_session, camera, when - self.origin, frame_size, bitrate,
+                            metadata_size, combined_bitrate)
         except OSError as error:
             self.stop_recording(error)
 
@@ -863,14 +919,22 @@ class MainWindow(QMainWindow):
         period = self.bitrate_period.currentData()
         self.settings.setValue("graph/bitratePeriod", "auto" if period is None else period)
 
+    def set_include_metadata(self, index, enabled):
+        panel = self.panels[index]
+        self.settings.setValue(f"{panel.settings_key}/includeMetadata", enabled)
+        self.graph.set_include_metadata(index, enabled)
+
     def tick(self):
         now = monotonic()
         for panel in self.panels:
-            on_frame = None
+            on_frame = on_metadata = None
             if self.recording is not None:
                 on_frame = lambda frame, camera=panel.name: self.record_point(
                     camera, frame.when, frame_size=frame.size / 1024)
-            panel.camera.tick(now, on_frame)
+                if panel.include_metadata.isChecked():
+                    on_metadata = lambda packet, camera=panel.name: self.record_point(
+                        camera, packet.when, metadata_size=packet.size / 1024)
+            panel.camera.tick(now, on_frame, on_metadata)
             panel.refresh()
         for button, targets in self.group_buttons.items():
             button.setEnabled(bool(self.available_group_targets(targets)))
@@ -883,8 +947,10 @@ class MainWindow(QMainWindow):
                 measurements = [camera.measurements for camera in self.cameras]
                 period = self.bitrate_period.currentData()
                 for panel, stats in zip(self.panels, measurements, strict=True):
-                    for timestamp, rate in stats.sample(now, period):
-                        self.record_point(panel.name, timestamp, bitrate=rate)
+                    for timestamp, rate, combined in stats.sample(now, period):
+                        self.record_point(panel.name, timestamp, bitrate=rate,
+                                          combined_bitrate=combined if panel.include_metadata.isChecked()
+                                          else None)
                 self.graph.update_plot(self.origin, now, measurements, active=active)
             if self.recording is not None:
                 try:

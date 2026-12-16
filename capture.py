@@ -80,12 +80,14 @@ def remembered_login(url):
 @dataclass(frozen=True)
 class StreamInfo:
     codec: str
+    has_metadata: bool = False
 
 
 @dataclass(frozen=True)
 class PacketRecord:
     when: float
     size: int
+    is_metadata: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,12 +109,16 @@ class Failure:
 class Measurements:
     frames: deque = field(default_factory=deque)
     rates: deque = field(default_factory=deque)
+    metadata_sizes: deque = field(default_factory=deque)
+    combined_rates: deque = field(default_factory=deque)
     packets: deque = field(default_factory=deque)
     rate_intervals: deque = field(default_factory=deque)
     pending_rate_centers: deque = field(default_factory=deque)
     gov_intervals: deque = field(default_factory=lambda: deque(maxlen=3))
     last_intra: FrameRecord | None = None
     received: int = 0
+    metadata_received: int = 0
+    has_metadata: bool = False
     last_rate_sample: float | None = None
     frame_count: int = 0
     intra_count: int = 0
@@ -126,7 +132,11 @@ class Measurements:
         if self.last_rate_sample is None:
             self.last_rate_sample = record.when
         self.packets.append(record)
-        self.received += record.size
+        if record.is_metadata:
+            self.metadata_received += record.size
+            self.metadata_sizes.append((record.when, record.size / 1024))
+        else:
+            self.received += record.size
 
     def add_frame(self, record):
         if self.last_frame is None:
@@ -156,7 +166,7 @@ class Measurements:
 
     def sample(self, now, period=DEFAULT_BITRATE_PERIOD):
         cutoff = now - HISTORY_SECONDS
-        for history in (self.frames, self.rates):
+        for history in (self.frames, self.rates, self.metadata_sizes, self.combined_rates):
             while history and history[0][0] < cutoff:
                 history.popleft()
         if self.last_frame is None or self.last_rate_sample is None:
@@ -165,11 +175,16 @@ class Measurements:
         if elapsed < BITRATE_SAMPLE_SECONDS:
             return []
 
-        received = 0
+        received = metadata = 0
         while self.packets and self.packets[0].when <= now:
-            received += self.packets.popleft().size
+            packet = self.packets.popleft()
+            if packet.is_metadata:
+                metadata += packet.size
+            else:
+                received += packet.size
         sample = received * 8 / (elapsed * 1_000_000)
-        self.rate_intervals.append((self.last_rate_sample, now, sample))
+        metadata_sample = metadata * 8 / (elapsed * 1_000_000)
+        self.rate_intervals.append((self.last_rate_sample, now, sample, metadata_sample))
         self.pending_rate_centers.append(self.last_rate_sample + elapsed / 2)
         self.last_rate_sample = now
 
@@ -180,20 +195,22 @@ class Measurements:
         latest_center = min(now, self.last_frame) - half_window
         while self.pending_rate_centers and self.pending_rate_centers[0] <= latest_center:
             center = self.pending_rate_centers.popleft()
-            self.rate = self.centered_rate(center, half_window)
-            ready.append((center, self.rate))
+            self.rate, metadata_rate = self.centered_rates(center, half_window)
+            self.rates.append((center, self.rate))
+            combined = self.rate + metadata_rate
+            self.combined_rates.append((center, combined))
+            ready.append((center, self.rate, combined))
         # Keep enough past intervals if the remaining centers use a larger window.
         next_center = self.pending_rate_centers[0] if self.pending_rate_centers else now
         cutoff = next_center - HISTORY_SECONDS / 2
         while self.rate_intervals and self.rate_intervals[0][1] <= cutoff:
             self.rate_intervals.popleft()
-        self.rates.extend(ready)
         return ready
 
-    def centered_rate(self, center, half_window):
-        weighted_rate = total_weight = 0
+    def centered_rates(self, center, half_window):
+        weighted_rate = weighted_metadata = total_weight = 0
         # Subtract the edge weight so an interval fades out at the window boundary.
-        for start, end, rate in reversed(self.rate_intervals):
+        for start, end, rate, metadata_rate in reversed(self.rate_intervals):
             start, end = start - center, end - center
             if end <= -half_window:
                 break
@@ -204,14 +221,16 @@ class Measurements:
             weight = (2 ** (-distance / half_window) - 0.5) * (end - start)
             total_weight += weight
             weighted_rate += weight * rate
-        return weighted_rate / total_weight
+            weighted_metadata += weight * metadata_rate
+        return weighted_rate / total_weight, weighted_metadata / total_weight
 
     def end_segment(self):
         if self.last_frame is not None:
-            while self.rates and self.rates[-1][0] > self.last_frame:
-                self.rates.pop()
-            if self.rates:
-                self.rates.append((self.last_frame, nan))
+            for history in (self.rates, self.combined_rates):
+                while history and history[-1][0] > self.last_frame:
+                    history.pop()
+                if history:
+                    history.append((self.last_frame, nan))
         self.first_frame = self.last_frame = self.rate = None
         self.packets.clear()
         self.rate_intervals.clear()
@@ -302,16 +321,22 @@ class CaptureAttempt:
 
     def read(self, source, stream):
         codec = stream.codec_context
-        self.events.put(StreamInfo(codec.codec.canonical_name))
+        # FFmpeg exposes ONVIF RTP metadata as a data stream with no codec.
+        metadata = [track for track in source.streams if track.type == "data"]
+        self.events.put(StreamInfo(codec.codec.canonical_name, bool(metadata)))
         # FFmpeg delivers H.264/H.265 demuxer packets as access units. The
         # decoder can reorder output, so carry the original packet's size.
         track_sizes = codec.name in {"h264", "hevc"}
         if track_sizes:
             codec.flags |= av.codec.context.Flags.copy_opaque
 
-        for packet in source.demux(stream):
+        for packet in source.demux(stream, *metadata):
             if self.cancel.is_set():
                 return
+            if packet.stream.index != stream.index:
+                if packet.size:
+                    self.events.put(PacketRecord(monotonic(), packet.size, is_metadata=True))
+                continue
             if packet.size:
                 self.events.put(PacketRecord(monotonic(), packet.size))
                 if track_sizes and not packet.is_corrupt:
@@ -428,7 +453,7 @@ class Camera:
             self.backoff_step = min(self.backoff_step + 1, len(BACKOFF) - 1)
             self.retry_at = now + delay
 
-    def tick(self, now, on_frame=None):
+    def tick(self, now, on_frame=None, on_metadata=None):
         if self.attempt is not None:
             queue = self.attempt.events
             while True:
@@ -442,8 +467,11 @@ class Camera:
                     self.failed(event)
                 elif isinstance(event, StreamInfo):
                     self.codec = event.codec
+                    self.measurements.has_metadata |= event.has_metadata
                 elif isinstance(event, PacketRecord):
                     self.measurements.add_packet(event)
+                    if event.is_metadata and on_metadata is not None:
+                        on_metadata(event)
                 elif event.when < self.deadline:
                     self.measurements.add_frame(event)
                     self.resolution = event.resolution

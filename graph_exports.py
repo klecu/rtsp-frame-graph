@@ -17,14 +17,17 @@ class GraphRecording:
         self.writer = csv.writer(self.file)
         try:
             self.writer.writerow(("session", "camera", "elapsed_seconds",
-                                  "frame_size_kib", "smoothed_bitrate_mbps"))
+                                  "frame_size_kib", "smoothed_bitrate_mbps",
+                                  "metadata_packet_size_kib", "smoothed_video_metadata_mbps"))
             self.file.flush()
         except OSError:
             self.file.close()
             raise
 
-    def write(self, session, camera, elapsed, frame_size, bitrate):
-        self.writer.writerow((session, camera, f"{elapsed:.6f}", frame_size, bitrate))
+    def write(self, session, camera, elapsed, frame_size, bitrate,
+              metadata_size=None, combined_bitrate=None):
+        self.writer.writerow((session, camera, f"{elapsed:.6f}", frame_size, bitrate,
+                              metadata_size, combined_bitrate))
 
 
 def save_graph_snapshot(path, graph, cameras):
