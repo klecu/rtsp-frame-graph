@@ -81,6 +81,7 @@ def remembered_login(url):
 class StreamInfo:
     codec: str
     has_metadata: bool = False
+    has_audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,8 @@ class PacketRecord:
     when: float
     size: int
     is_metadata: bool = False
+    is_audio: bool = False
+    metadata_payload: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -109,7 +112,11 @@ class Failure:
 class Measurements:
     frames: deque = field(default_factory=deque)
     rates: deque = field(default_factory=deque)
+    audio_received: int = 0
+    audio_sizes: deque = field(default_factory=deque)
     metadata_sizes: deque = field(default_factory=deque)
+    metadata_rates: deque = field(default_factory=deque)
+    audio_rates: deque = field(default_factory=deque)
     combined_rates: deque = field(default_factory=deque)
     packets: deque = field(default_factory=deque)
     rate_intervals: deque = field(default_factory=deque)
@@ -119,6 +126,7 @@ class Measurements:
     received: int = 0
     metadata_received: int = 0
     has_metadata: bool = False
+    has_audio: bool = False
     last_rate_sample: float | None = None
     frame_count: int = 0
     intra_count: int = 0
@@ -132,7 +140,10 @@ class Measurements:
         if self.last_rate_sample is None:
             self.last_rate_sample = record.when
         self.packets.append(record)
-        if record.is_metadata:
+        if record.is_audio:
+            self.audio_received += record.size
+            self.audio_sizes.append((record.when, record.size / 1024))
+        elif record.is_metadata:
             self.metadata_received += record.size
             self.metadata_sizes.append((record.when, record.size / 1024))
         else:
@@ -166,7 +177,7 @@ class Measurements:
 
     def sample(self, now, period=DEFAULT_BITRATE_PERIOD):
         cutoff = now - HISTORY_SECONDS
-        for history in (self.frames, self.rates, self.metadata_sizes, self.combined_rates):
+        for history in (self.frames, self.metadata_sizes, self.audio_sizes, *self.rate_histories):
             while history and history[0][0] < cutoff:
                 history.popleft()
         if self.last_frame is None or self.last_rate_sample is None:
@@ -175,16 +186,18 @@ class Measurements:
         if elapsed < BITRATE_SAMPLE_SECONDS:
             return []
 
-        received = metadata = 0
+        received = metadata = audio = 0
         while self.packets and self.packets[0].when <= now:
             packet = self.packets.popleft()
-            if packet.is_metadata:
+            if packet.is_audio:
+                audio += packet.size
+            elif packet.is_metadata:
                 metadata += packet.size
             else:
                 received += packet.size
-        sample = received * 8 / (elapsed * 1_000_000)
-        metadata_sample = metadata * 8 / (elapsed * 1_000_000)
-        self.rate_intervals.append((self.last_rate_sample, now, sample, metadata_sample))
+        to_mbps = 8 / (elapsed * 1_000_000)
+        self.rate_intervals.append((self.last_rate_sample, now, received * to_mbps,
+                                    metadata * to_mbps, audio * to_mbps))
         self.pending_rate_centers.append(self.last_rate_sample + elapsed / 2)
         self.last_rate_sample = now
 
@@ -195,8 +208,10 @@ class Measurements:
         latest_center = min(now, self.last_frame) - half_window
         while self.pending_rate_centers and self.pending_rate_centers[0] <= latest_center:
             center = self.pending_rate_centers.popleft()
-            self.rate, metadata_rate = self.centered_rates(center, half_window)
+            self.rate, metadata_rate, audio_rate = self.centered_rates(center, half_window)
             self.rates.append((center, self.rate))
+            self.metadata_rates.append((center, metadata_rate))
+            self.audio_rates.append((center, audio_rate))
             combined = self.rate + metadata_rate
             self.combined_rates.append((center, combined))
             ready.append((center, self.rate, combined))
@@ -208,9 +223,9 @@ class Measurements:
         return ready
 
     def centered_rates(self, center, half_window):
-        weighted_rate = weighted_metadata = total_weight = 0
+        weighted_rate = weighted_metadata = weighted_audio = total_weight = 0
         # Subtract the edge weight so an interval fades out at the window boundary.
-        for start, end, rate, metadata_rate in reversed(self.rate_intervals):
+        for start, end, rate, metadata_rate, audio_rate in reversed(self.rate_intervals):
             start, end = start - center, end - center
             if end <= -half_window:
                 break
@@ -222,11 +237,17 @@ class Measurements:
             total_weight += weight
             weighted_rate += weight * rate
             weighted_metadata += weight * metadata_rate
-        return weighted_rate / total_weight, weighted_metadata / total_weight
+            weighted_audio += weight * audio_rate
+        return (weighted_rate / total_weight, weighted_metadata / total_weight,
+                weighted_audio / total_weight)
+
+    @property
+    def rate_histories(self):
+        return self.rates, self.metadata_rates, self.audio_rates, self.combined_rates
 
     def end_segment(self):
         if self.last_frame is not None:
-            for history in (self.rates, self.combined_rates):
+            for history in self.rate_histories:
                 while history and history[-1][0] > self.last_frame:
                     history.pop()
                 if history:
@@ -287,13 +308,14 @@ def av_failure(error):
 
 
 class CaptureAttempt:
-    def __init__(self, url, preview):
+    def __init__(self, url, preview, wants_metadata):
         self.events = SimpleQueue()
         self.preview = LatestFrame()
         self.preview.subscribe(preview)
         self.thumbnail = LatestFrame(one_shot=True)
         self.thumbnail.subscribe(True)
         self.cancel = Event()
+        self.wants_metadata = wants_metadata
         self.thread = Thread(target=self.run, args=(url,), name="RTSP capture")
         self.thread.start()
 
@@ -323,19 +345,26 @@ class CaptureAttempt:
         codec = stream.codec_context
         # FFmpeg exposes ONVIF RTP metadata as a data stream with no codec.
         metadata = [track for track in source.streams if track.type == "data"]
-        self.events.put(StreamInfo(codec.codec.canonical_name, bool(metadata)))
+        audio = source.streams.audio
+        self.events.put(StreamInfo(codec.codec.canonical_name, bool(metadata), bool(audio)))
         # FFmpeg delivers H.264/H.265 demuxer packets as access units. The
         # decoder can reorder output, so carry the original packet's size.
         track_sizes = codec.name in {"h264", "hevc"}
         if track_sizes:
             codec.flags |= av.codec.context.Flags.copy_opaque
 
-        for packet in source.demux(stream, *metadata):
+        for packet in source.demux(stream, *metadata, *audio):
             if self.cancel.is_set():
                 return
             if packet.stream.index != stream.index:
                 if packet.size:
-                    self.events.put(PacketRecord(monotonic(), packet.size, is_metadata=True))
+                    is_audio = packet.stream.type == "audio"
+                    payload = None
+                    if not is_audio and self.wants_metadata.is_set():
+                        payload = bytes(memoryview(packet)[:65_536])
+                    self.events.put(PacketRecord(monotonic(), packet.size,
+                                                 is_metadata=not is_audio, is_audio=is_audio,
+                                                 metadata_payload=payload))
                 continue
             if packet.size:
                 self.events.put(PacketRecord(monotonic(), packet.size))
@@ -375,6 +404,7 @@ class Camera:
         self.attempt = None
         self.url = None
         self.wants_preview = False
+        self.wants_metadata = Event()
         self.action = None
         self.retry_at = None
         self.retry_number = 0
@@ -400,7 +430,13 @@ class Camera:
         self.codec = None
         self.resolution = None
         self.deadline = now + FIRST_FRAME_SECONDS
-        self.attempt = CaptureAttempt(self.url, self.wants_preview)
+        self.attempt = CaptureAttempt(self.url, self.wants_preview, self.wants_metadata)
+
+    def set_metadata_view(self, enabled):
+        if enabled:
+            self.wants_metadata.set()
+        else:
+            self.wants_metadata.clear()
 
     def set_preview(self, enabled):
         self.wants_preview = enabled
@@ -453,7 +489,7 @@ class Camera:
             self.backoff_step = min(self.backoff_step + 1, len(BACKOFF) - 1)
             self.retry_at = now + delay
 
-    def tick(self, now, on_frame=None, on_metadata=None):
+    def tick(self, now, on_frame=None, on_metadata=None, on_audio=None):
         if self.attempt is not None:
             queue = self.attempt.events
             while True:
@@ -467,11 +503,14 @@ class Camera:
                     self.failed(event)
                 elif isinstance(event, StreamInfo):
                     self.codec = event.codec
+                    self.measurements.has_audio |= event.has_audio
                     self.measurements.has_metadata |= event.has_metadata
                 elif isinstance(event, PacketRecord):
                     self.measurements.add_packet(event)
                     if event.is_metadata and on_metadata is not None:
                         on_metadata(event)
+                    if event.is_audio and on_audio is not None:
+                        on_audio(event)
                 elif event.when < self.deadline:
                     self.measurements.add_frame(event)
                     self.resolution = event.resolution

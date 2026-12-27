@@ -11,26 +11,35 @@ import signal
 import sys
 from threading import Condition, Thread
 from time import monotonic
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6 import __version__ as pyside_version
-from PySide6.QtCore import QEvent, QRectF, QSettings, QStandardPaths, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtCore import QEvent, QRectF, QRegularExpression, QSettings, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontDatabase, QImage, QPixmap, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGraphicsItem, QGraphicsPixmapItem, QGraphicsScene,
     QGraphicsView, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QPushButton, QStackedLayout, QStyle, QToolButton, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QSplitter, QStackedLayout, QStyle, QToolButton, QVBoxLayout, QWidget,
 )
 
 from capture import (BITRATE_SAMPLE_SECONDS, DEFAULT_BITRATE_PERIOD, MAX_MANUAL_BITRATE_PERIOD,
                      Camera, ConnectionInputError, DISPLAY_SECONDS, HISTORY_SECONDS, av,
                      camera_url, remembered_login)
+from camera_credentials import credential_service, system_keyring
 from graph_exports import GraphRecording, save_graph_snapshot
 
 CAMERAS = ("Camera A", "Camera B")
 COLORS = (("#67aaff", "#2b6bb8"), ("#ffae5c", "#a74a0a"))
 CODEC_LABELS = {"h264": "H.264", "hevc": "H.265", "av1": "AV1"}
+
+
+def recording_estimate(bitrate_mbps, days):
+    if days is None:
+        return ""
+    gigabytes = bitrate_mbps * days * 86_400 / 8_000
+    return f" · {gigabytes:,.2f} GB / {days:,} d"
 
 
 class ImageConverter:
@@ -317,6 +326,39 @@ class LiveView(QWidget):
         super().closeEvent(event)
 
 
+class MetadataView(QWidget):
+    def __init__(self, name, camera, parent):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(f"{name} · Live Metadata")
+        self.resize(820, 480)
+        self.camera = camera
+        self.status = QLabel()
+        self.stream = QPlainTextEdit(readOnly=True, maximumBlockCount=400)
+        self.stream.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.status)
+        layout.addWidget(self.stream)
+        self.refresh()
+
+    def append_packet(self, packet):
+        payload = packet.metadata_payload
+        if payload is None:
+            return
+        body = payload.decode("utf-8", errors="replace").replace("\0", "\\0")
+        if len(payload) < packet.size:
+            body += f"\n[Showing first {len(payload):,} bytes]"
+        self.stream.appendPlainText(f"[{packet.size:,} bytes]\n{body}\n")
+
+    def refresh(self):
+        status = self.camera.status
+        if status == "Live":
+            status = ("Live · Receiving metadata" if self.camera.measurements.has_metadata
+                      else "Live · No metadata track detected")
+        if self.status.text() != status:
+            self.status.setText(status)
+
+
 class FrameSizeAxis(pg.AxisItem):
     """Label square-root plot coordinates with the original frame sizes."""
 
@@ -324,33 +366,101 @@ class FrameSizeAxis(pg.AxisItem):
         return [f"{(value * scale) ** 2:.4g}" for value in values]
 
 
-class ComparisonGraph(pg.PlotWidget):
+class BitrateBars(pg.PlotWidget):
+    def __init__(self, background, colors):
+        super().__init__(background=background)
+        self.setFixedWidth(252)
+        self.hideAxis("left")
+        self.showAxis("right")
+        self.setLabel("right", "Bitrate", units="bps")
+        self.getAxis("right").setWidth(85)
+        self.getAxis("right").setScale(1_000_000)
+        self.getAxis("bottom").setTicks([list(enumerate(("A vis.", "A total", "B vis.", "B total")))])
+        self.getAxis("bottom").setStyle(tickLength=0)
+        self.setMouseEnabled(x=False, y=False)
+        self.setMenuEnabled(False)
+        self.hideButtons()
+        self.showGrid(y=True, alpha=0.18)
+        self.setXRange(-0.5, 3.5, padding=0)
+        brushes = []
+        for color in colors:
+            visible = QColor(color)
+            visible.setAlpha(135)
+            brushes.extend((visible, QColor(color)))
+        self.bars = pg.BarGraphItem(x=np.arange(4), height=np.zeros(4), width=0.68,
+                                    brushes=brushes, pen=None)
+        self.addItem(self.bars)
+
+    def update_bars(self, rates, peak):
+        self.bars.setOpts(height=[rate if rate is not None else 0 for rate in rates])
+        peak = max(peak, *(rate or 0 for rate in rates))
+        self.setYRange(0, peak * 1.08 if peak else 0.001, padding=0)
+        details = []
+        for index, (visible, overall) in enumerate(zip(rates[::2], rates[1::2], strict=True)):
+            for label, rate in (("visible", visible), ("total", overall)):
+                value = pg.siFormat(rate * 1_000_000, suffix="bps") if rate is not None else "—"
+                details.append(f"{CAMERAS[index]} {label}  {value}")
+        self.setToolTip("\n".join(details) + "\nTotal is averaged over active capture time.")
+
+
+class ComparisonGraph(QSplitter):
     following_changed = Signal(bool)
     visible_bitrates_updated = Signal(tuple)
 
     def __init__(self):
-        super().__init__(axisItems={"left": FrameSizeAxis("left")})
+        super().__init__(Qt.Orientation.Vertical)
+        self.setChildrenCollapsible(False)
+        self.video = pg.PlotWidget(axisItems={"left": FrameSizeAxis("left")})
         self.following_live = True
         self.scrolling_live = False
         self.plot_origin = None
         self.elapsed = 0
         self.measurements = []
         self.use_dark = QApplication.palette().window().color().lightness() < 128
-        self.setBackground("#171a1f" if self.use_dark else "#ffffff")
-        plot = self.getPlotItem()
-        plot.setLabel("bottom", "Elapsed time", units="s")
-        plot.getAxis("bottom").enableAutoSIPrefix(False)
-        plot.setLabel("left", "Encoded frame size (square-root scale)", units="KiB")
-        frame_axis = plot.getAxis("left")
-        frame_axis.enableAutoSIPrefix(False)
-        # The curve is in Mbps. Scale the axis to bps before applying SI prefixes.
-        bitrate_axis = plot.getAxis("right")
-        bitrate_axis.setScale(1_000_000)
-        plot.setLabel("right", "Smoothed bitrate", units="bps")
-        for side in ("left", "right", "bottom"):
-            axis = plot.getAxis(side)
-            axis.setTextPen("#d0d7e0" if self.use_dark else "#334151")
-            axis.setPen("#818d9a")
+        background = "#171a1f" if self.use_dark else "#ffffff"
+        self.video.setBackground(background)
+        self.video.setMinimumHeight(165)
+        plot = self.video.getPlotItem()
+        plot.setLabel("left", "Video · frame size (√ scale)", units="KiB")
+        self.tracks = {}
+        for kind in ("metadata", "audio"):
+            track = pg.PlotWidget(background=background)
+            track.setMinimumHeight(95)
+            track.setLabel("left", kind.title(), units="KiB")
+            track.getAxis("left").enableAutoSIPrefix(False)
+            track.showGrid(x=True, y=True, alpha=0.18)
+            track.setMouseEnabled(x=True, y=False)
+            track.setMenuEnabled(False)
+            track.hideButtons()
+            track.setXLink(plot)
+            box = track.getViewBox()
+            box.setLimits(minXRange=0.5, maxXRange=HISTORY_SECONDS)
+            box.sigRangeChangedManually.connect(
+                lambda axes, box=box: self.navigate_track(box, axes))
+            self.tracks[kind] = track
+        self.rows = {}
+        self.bitrate_bars = {}
+        colors = [variants[0 if self.use_dark else 1] for variants in COLORS]
+        for kind, widget in (("video", self.video), *self.tracks.items()):
+            row = QWidget()
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(4)
+            meter = BitrateBars(background, colors)
+            layout.addWidget(widget, 1)
+            layout.addWidget(meter)
+            self.addWidget(row)
+            self.rows[kind] = row
+            self.bitrate_bars[kind] = meter
+            widget.getAxis("left").setWidth(82)
+            widget.getAxis("left").enableAutoSIPrefix(False)
+            widget.setLabel("bottom", "Elapsed time", units="s")
+            widget.getAxis("bottom").enableAutoSIPrefix(False)
+            for axis in (widget.getAxis("left"), widget.getAxis("bottom"),
+                         meter.getAxis("right"), meter.getAxis("bottom")):
+                axis.setTextPen("#d0d7e0" if self.use_dark else "#334151")
+                axis.setPen("#818d9a")
+        self.setSizes([360, 125, 125])
         plot.showGrid(x=True, y=True, alpha=0.18)
         plot.setMouseEnabled(x=True, y=False)
         plot.vb.setMouseMode(pg.ViewBox.PanMode)
@@ -361,15 +471,15 @@ class ComparisonGraph(pg.PlotWidget):
         self.bitrate = pg.ViewBox(enableMouse=False, enableMenu=False)
         self.bitrate.setEnabled(False)  # Let the main view receive drag and wheel events.
         plot.scene().addItem(self.bitrate)
-        bitrate_axis.linkToView(self.bitrate)
+        self.bitrate.setYLink(self.bitrate_bars["video"].getViewBox())
         self.bitrate.setXLink(plot)
         plot.vb.sigResized.connect(self.align_axes)
         self.align_axes()
         self.frame_series = []
         self.frame_extrema = []
-        self.metadata_series = []
+        self.packet_series = {kind: [] for kind in self.tracks}
         self.rate_series = []
-        self.include_metadata = [False] * len(CAMERAS)
+
         self.legend = plot.addLegend(offset=(12, 12),
                                      labelTextColor="#dce3ec" if self.use_dark else "#253548")
         for name, variants in zip(CAMERAS, COLORS, strict=True):
@@ -379,11 +489,10 @@ class ComparisonGraph(pg.PlotWidget):
             impulses = pg.PlotCurveItem(pen=pg.mkPen(frame_pen), connect="pairs",
                                         name=f"{name} frame size")
             extrema = pg.ScatterPlotItem(size=3, pen=None, brush=pg.mkBrush(color))
-            metadata_brush = QColor(color)
-            metadata_brush.setAlpha(100)
-            bars = pg.BarGraphItem(x=[], height=[], width=0, pen=None, brush=metadata_brush)
-            bars.setZValue(-1)
-            bars.hide()
+            for kind, track in self.tracks.items():
+                bars = pg.BarGraphItem(x=[], height=[], width=0, pen=None, brush=frame_pen)
+                track.addItem(bars)
+                self.packet_series[kind].append(bars)
             rate = pg.PlotCurveItem(pen=pg.mkPen(color, width=2), connect="finite",
                                     name=f"{name} bitrate")
             # Live scrolling translates these curves between data refreshes.
@@ -391,12 +500,10 @@ class ComparisonGraph(pg.PlotWidget):
             rate.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
             plot.addItem(impulses)
             plot.addItem(extrema)
-            plot.addItem(bars)
             self.bitrate.addItem(rate)
             self.legend.addItem(rate, rate.name())
             self.frame_series.append(impulses)
             self.frame_extrema.append(extrema)
-            self.metadata_series.append(bars)
             self.rate_series.append(rate)
         self.draw_timer = QTimer(self, interval=0, singleShot=True)
         self.draw_timer.timeout.connect(self.draw_visible)
@@ -405,23 +512,30 @@ class ComparisonGraph(pg.PlotWidget):
         plot.vb.sigResized.connect(self.schedule_draw)
         self.update_plot(None, None, [])
 
-    def set_include_metadata(self, index, enabled):
-        if self.include_metadata[index] == enabled:
-            return
-        self.include_metadata[index] = enabled
-        name, bars, rate = CAMERAS[index], self.metadata_series[index], self.rate_series[index]
-        bars.setVisible(enabled)
-        if enabled:
-            self.legend.addItem(bars, f"{name} metadata")
-        else:
-            self.legend.removeItem(bars)
-        self.legend.getLabel(rate).setText(f"{name} video + metadata bitrate" if enabled else rate.name())
-        label = "Frame / metadata packet size" if any(self.include_metadata) else "Encoded frame size"
-        self.getPlotItem().setLabel("left", f"{label} (square-root scale)", units="KiB")
+    def navigate_track(self, box, axes):
+        if axes[0]:
+            self.set_following(False)
+            self.video.setXRange(*box.viewRange()[0], padding=0)
+
+    def set_track(self, kind, index, enabled):
+        self.packet_series[kind][index].setVisible(enabled)
+        bottom = self.video
+        for key, track in self.tracks.items():
+            visible = any(item.isVisible() for item in self.packet_series[key])
+            self.rows[key].setVisible(visible)
+            if visible:
+                bottom = track
+        for kind, widget in (("video", self.video), *self.tracks.items()):
+            axis = widget.getAxis("bottom")
+            axis.setStyle(showValues=widget is bottom)
+            axis.showLabel(widget is bottom)
+            height = 40 if widget is bottom else 20
+            axis.setHeight(height)
+            self.bitrate_bars[kind].getAxis("bottom").setHeight(height)
         self.schedule_draw()
 
     def align_axes(self):
-        view = self.getPlotItem().vb
+        view = self.video.getPlotItem().vb
         self.bitrate.setGeometry(view.sceneBoundingRect())
         self.bitrate.linkedViewChanged(view, pg.ViewBox.XAxis)
 
@@ -430,11 +544,11 @@ class ComparisonGraph(pg.PlotWidget):
         self.plot_origin = origin
         self.elapsed = max(0, now - origin) if origin is not None else 0
         self.measurements = measurements
-        view = self.getPlotItem().vb
         # Leave room to move the live edge before the next data refresh.
         latest = self.elapsed + BITRATE_SAMPLE_SECONDS if active else self.elapsed
-        view.setLimits(xMin=max(0, self.elapsed - HISTORY_SECONDS),
-                       xMax=max(DISPLAY_SECONDS, latest))
+        for widget in (self.video, *self.tracks.values()):
+            widget.getViewBox().setLimits(xMin=max(0, self.elapsed - HISTORY_SECONDS),
+                                          xMax=max(DISPLAY_SECONDS, latest))
         if new_session:
             self.set_following(True)
         if self.following_live:
@@ -477,7 +591,7 @@ class ComparisonGraph(pg.PlotWidget):
 
     def show_live_range(self, elapsed):
         right = max(DISPLAY_SECONDS, elapsed)
-        self.setXRange(right - DISPLAY_SECONDS, right, padding=0)
+        self.video.setXRange(right - DISPLAY_SECONDS, right, padding=0)
 
     @staticmethod
     def points_between(history, left, right, *, neighbors=False):
@@ -509,17 +623,17 @@ class ComparisonGraph(pg.PlotWidget):
 
     def draw_visible(self):
         self.draw_timer.stop()
-        view = self.getPlotItem().vb
+        view = self.video.getPlotItem().vb
         left, right = view.viewRange()[0]
         columns = max(1, int(view.width()))
         origin = self.plot_origin or 0
         start, end = origin + left, origin + right
         max_frame = max_rate = 0
-        average_bitrates = []
+        peaks = dict.fromkeys(self.tracks, 0)
+        bar_rates = {kind: [None] * (2 * len(CAMERAS)) for kind in self.bitrate_bars}
         for index, stats in enumerate(self.measurements):
             impulses, extrema = self.frame_series[index], self.frame_extrema[index]
-            bars, line = self.metadata_series[index], self.rate_series[index]
-            include_metadata = self.include_metadata[index]
+            line = self.rate_series[index]
             times, sizes = self.points_between(stats.frames, start, end)
             times = times - origin
             if sizes.size:
@@ -543,31 +657,45 @@ class ComparisonGraph(pg.PlotWidget):
             else:
                 impulses.setData([], [])
                 extrema.setData([], [])
-            if include_metadata:
-                times, sizes = self.points_between(stats.metadata_sizes, start, end)
+            for kind, packets in (("metadata", stats.metadata_sizes), ("audio", stats.audio_sizes)):
+                bars = self.packet_series[kind][index]
+                if not bars.isVisible():
+                    continue
+                times, sizes = self.points_between(packets, start, end)
                 times = times - origin
                 column_width = (right - left) / columns
                 if sizes.size:
-                    max_frame = max(max_frame, float(sizes.max()))
+                    peaks[kind] = max(peaks[kind], float(sizes.max()))
                     if sizes.size > columns:
                         pixels = np.minimum(((times - left) / column_width).astype(int), columns - 1)
                         starts = np.r_[0, np.flatnonzero(np.diff(pixels)) + 1]
                         sizes = np.maximum.reduceat(sizes, starts)
                         times = left + (pixels[starts] + 0.5) * column_width
-                bars.setOpts(x=times, height=np.sqrt(sizes), width=2 * column_width)
-            history = stats.combined_rates if include_metadata else stats.rates
-            times, rates = self.points_between(history, start, end, neighbors=True)
-            average_bitrates.append(self.average_visible_bitrate(times, rates, start, end))
-            if rates.size:
-                line.setData(times - origin, rates)
-                valid_rates = rates[np.isfinite(rates)]
-                if valid_rates.size:
-                    max_rate = max(max_rate, float(valid_rates.max()))
-            else:
-                line.setData([], [])
-        self.setYRange(0, np.sqrt(max_frame) * 1.06 or 1, padding=0)
-        self.bitrate.setYRange(0, max_rate * 1.06 or 1, padding=0)
-        self.visible_bitrates_updated.emit(tuple(average_bitrates))
+                bars.setOpts(x=times, height=sizes, width=2 * column_width)
+            for kind, history, received, available in (
+                ("video", stats.rates, stats.received, True),
+                ("metadata", stats.metadata_rates, stats.metadata_received,
+                 stats.has_metadata and self.packet_series["metadata"][index].isVisible()),
+                ("audio", stats.audio_rates, stats.audio_received,
+                 stats.has_audio and self.packet_series["audio"][index].isVisible()),
+            ):
+                if not available:
+                    continue
+                times, rates = self.points_between(history, start, end, neighbors=True)
+                visible = self.average_visible_bitrate(times, rates, start, end)
+                overall = received * 8 / (stats.active_seconds * 1_000_000) if stats.active_seconds else None
+                bar_rates[kind][2 * index:2 * index + 2] = [visible, overall]
+                if kind == "video":
+                    line.setData(times - origin, rates)
+                    valid_rates = rates[np.isfinite(rates)]
+                    if valid_rates.size:
+                        max_rate = max(max_rate, float(valid_rates.max()))
+        for kind, peak in peaks.items():
+            self.tracks[kind].setYRange(0, peak * 1.08 or 1, padding=0)
+        self.video.setYRange(0, np.sqrt(max_frame) * 1.06 or 1, padding=0)
+        for kind, meter in self.bitrate_bars.items():
+            meter.update_bars(bar_rates[kind], max_rate if kind == "video" else 0)
+        self.visible_bitrates_updated.emit(tuple(bar_rates["video"][::2]))
 
 
 class CameraPanel(QGroupBox):
@@ -577,20 +705,42 @@ class CameraPanel(QGroupBox):
         self.camera = camera
         self.name = name
         self.preview = None
+        self.metadata_view = None
         self.settings_key = f"cameras/{slot}"
         self.unsaved_login = None
         self.capture_address = None
+        self.url_dropdown = QComboBox()
+        self.url_dropdown.setEditable(True)
+        self.url_dropdown.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.url_dropdown.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.url_dropdown.setAccessibleName("RTSP URL")
+        self.url_dropdown.lineEdit().setPlaceholderText("rtsp://camera/stream")
         self.fields = {
-            "url": QLineEdit(placeholderText="rtsp://camera/stream"),
+            "url": self.url_dropdown.lineEdit(),
             "username": QLineEdit(),
             "password": QLineEdit(echoMode=QLineEdit.EchoMode.Password),
         }
         for key in ("url", "username"):
             self.fields[key].setText(window.settings.value(f"{self.settings_key}/{key}", "", type=str))
+        self.update_url_dropdown(window.url_history)
+        self.url_dropdown.activated.connect(self.select_saved_url)
         form = QFormLayout()
         for label, field_name in (("RTSP URL", "url"), ("Username", "username"), ("Password", "password")):
-            form.addRow(label, self.fields[field_name])
+            form.addRow(label, self.url_dropdown if field_name == "url" else self.fields[field_name])
             self.fields[field_name].textEdited.connect(self.clear_error)
+        self.remember_password = QCheckBox("Remember password")
+        self.remember_password.setToolTip("Save the password in the OS credential store after connecting.")
+        self.forget_password_button = QPushButton("Forget password")
+        self.forget_password_button.setToolTip("Delete the saved password for this camera host and username.")
+        self.forget_password_button.clicked.connect(self.forget_password)
+        password_controls = QHBoxLayout()
+        password_controls.addWidget(self.remember_password)
+        password_controls.addWidget(self.forget_password_button)
+        password_controls.addStretch()
+        form.addRow("", password_controls)
+        for field in ("url", "username"):
+            self.fields[field].textEdited.connect(self.fields["password"].clear)
 
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -598,10 +748,23 @@ class CameraPanel(QGroupBox):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.include_metadata = QCheckBox("Include metadata")
-        self.include_metadata.setChecked(
-            window.settings.value(f"{self.settings_key}/includeMetadata", False, type=bool))
-        self.include_metadata.setToolTip("Show metadata packet sizes and add their payload to bitrate.")
+        self.include_metadata = QCheckBox()
+        self.include_metadata.setAccessibleName("Show metadata graph")
+        self.metadata_button = QPushButton("Metadata ↗", flat=True)
+        self.metadata_button.setAccessibleName("Open live metadata")
+        self.metadata_button.setToolTip("Open the live metadata text stream.")
+        self.metadata_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.metadata_button.clicked.connect(self.open_metadata)
+        self.include_audio = QCheckBox("Audio")
+        tracks = QHBoxLayout()
+        for kind, checkbox in (("Metadata", self.include_metadata), ("Audio", self.include_audio)):
+            checkbox.setChecked(window.settings.value(
+                f"{self.settings_key}/include{kind}", True, type=bool))
+            checkbox.setToolTip(f"Show and record {kind.lower()} packet sizes in KiB.")
+        tracks.addWidget(self.include_metadata)
+        tracks.addWidget(self.metadata_button)
+        tracks.addWidget(self.include_audio)
+        tracks.addStretch()
         controls = QHBoxLayout()
         self.start_button = QPushButton("Start")
         self.stop_button = QPushButton("Stop")
@@ -618,7 +781,7 @@ class CameraPanel(QGroupBox):
         self.field_error.hide()
         info = QVBoxLayout()
         info.addLayout(controls)
-        info.addWidget(self.include_metadata)
+        info.addLayout(tracks)
         info.addWidget(self.status)
         info.addWidget(self.summary)
         row = QHBoxLayout()
@@ -637,6 +800,33 @@ class CameraPanel(QGroupBox):
         for field in self.fields.values():
             field.setStyleSheet("")
 
+    def select_saved_url(self):
+        self.clear_error()
+        settings = self.window.settings
+        last_url = settings.value(f"{self.settings_key}/url", "", type=str)
+        last_username = settings.value(f"{self.settings_key}/username", "", type=str)
+        address = self.url_dropdown.currentText()
+        username = last_username if address == last_url else ""
+        if not username:
+            try:
+                service = credential_service(camera_url(address))
+            except ConnectionInputError:
+                pass
+            else:
+                username = self.window.saved_keyring_usernames.get(service, "")
+        self.fields["username"].setText(username)
+        self.fields["password"].clear()
+        self.remember_password.setChecked(False)
+
+    def update_url_dropdown(self, urls):
+        current_text = self.url_dropdown.currentText()
+        self.url_dropdown.clear()
+        self.url_dropdown.addItems(urls)
+        index = self.url_dropdown.findText(current_text)
+        self.url_dropdown.setCurrentIndex(index)
+        if index < 0:
+            self.url_dropdown.setEditText(current_text)
+
     def start(self):
         self.clear_error()
         try:
@@ -649,6 +839,20 @@ class CameraPanel(QGroupBox):
             self.field_error.setText(str(error))
             self.field_error.show()
             return
+        service = credential_service(url)
+        parts = urlsplit(url)
+        if parts.username and parts.password is None:
+            username = unquote(parts.username)
+            try:
+                password = system_keyring().get_password(service, username)
+            except Exception:
+                if self.window.saved_keyring_usernames.get(service) == username:
+                    self.show_password_message("Couldn't open the OS credential store. Enter the camera password.")
+                    return
+            else:
+                if password:
+                    address = urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1]))
+                    url = camera_url(address, username, password)
         now = monotonic()
         self.window.begin_graph_session(now)
         self.unsaved_login = remembered_login(url)
@@ -657,6 +861,51 @@ class CameraPanel(QGroupBox):
         self.camera.start(url, now)
         self.refresh()
         self.refresh_summary(None)
+
+    def show_password_message(self, message):
+        self.field_error.setText(message)
+        self.field_error.show()
+
+    def save_password(self):
+        url = self.camera.url
+        parts = urlsplit(url)
+        if not parts.username or not parts.password:
+            return
+        service = credential_service(url)
+        username = unquote(parts.username)
+        try:
+            system_keyring().set_password(service, username, unquote(parts.password))
+        except Exception:
+            self.show_password_message("Couldn't save the password in the OS credential store.")
+            return
+        self.window.saved_keyring_usernames[service] = username
+        self.window.settings.setValue("cameras/keyringUsernames", self.window.saved_keyring_usernames)
+
+    def forget_password(self):
+        self.clear_error()
+        try:
+            url = camera_url(self.fields["url"].text(), self.fields["username"].text())
+        except ConnectionInputError as error:
+            self.show_password_message(str(error))
+            return
+        service = credential_service(url)
+        username = remembered_login(url)[1] or self.window.saved_keyring_usernames.get(service)
+        if not username:
+            self.show_password_message("Enter the username whose saved password you want to forget.")
+            return
+        try:
+            system_keyring().delete_password(service, username)
+        except Exception:
+            self.show_password_message(
+                "Couldn't delete the password. Check whether the OS credential store is unlocked "
+                "and has an entry for this username.")
+            return
+        if self.window.saved_keyring_usernames.get(service) == username:
+            self.window.saved_keyring_usernames.pop(service)
+            self.window.settings.setValue("cameras/keyringUsernames", self.window.saved_keyring_usernames)
+        self.fields["password"].clear()
+        self.remember_password.setChecked(False)
+        self.window.statusBar().showMessage("Saved camera password removed.", 5000)
 
     def stop(self):
         if self.preview is not None:
@@ -680,18 +929,39 @@ class CameraPanel(QGroupBox):
     def preview_closed(self):
         self.preview = None
 
+    def open_metadata(self):
+        if self.metadata_view is None:
+            self.metadata_view = MetadataView(self.name, self.camera, self.window)
+            self.metadata_view.destroyed.connect(self.metadata_closed)
+            self.camera.set_metadata_view(True)
+        self.metadata_view.show()
+        self.metadata_view.raise_()
+        self.metadata_view.activateWindow()
+
+    def metadata_closed(self):
+        self.metadata_view = None
+        self.camera.set_metadata_view(False)
+
     def refresh(self):
+        if self.metadata_view is not None:
+            self.metadata_view.refresh()
         if self.unsaved_login is not None and self.camera.measurements.frame_count:
             url, username = self.unsaved_login
             self.unsaved_login = None
             settings = self.window.settings
             settings.setValue(f"{self.settings_key}/url", url)
             settings.setValue(f"{self.settings_key}/username", username)
+            self.window.remember_url(url)
+            if self.remember_password.isChecked():
+                self.save_password()
             settings.sync()
             if settings.status() != QSettings.Status.NoError:
                 self.field_error.setText("Couldn't save the last connection settings.")
                 self.field_error.show()
         busy = self.camera.enabled or self.camera.attempt is not None
+        self.url_dropdown.setDisabled(busy)
+        self.remember_password.setDisabled(busy)
+        self.forget_password_button.setDisabled(busy)
         for field in self.fields.values():
             field.setReadOnly(busy)
         self.start_button.setEnabled(not busy)
@@ -711,18 +981,26 @@ class CameraPanel(QGroupBox):
 
     def refresh_summary(self, average_bitrate):
         stats = self.camera.measurements
+        field = self.window.recording_days
+        days = int(field.text()) if field.hasAcceptableInput() else None
         bitrate = "—"
         if average_bitrate is not None:
             bitrate = f"{average_bitrate:.3f} Mb/s"
+            bitrate += recording_estimate(average_bitrate, days)
         elif self.camera.status == "Live" and stats.rate is None:
             bitrate = "Buffering…"
         fps = f"{stats.frame_count / stats.active_seconds:.2f}" if stats.active_seconds >= 1 else "—"
         megabytes = stats.received / 1_000_000
-        overall = f"{megabytes * 8 / stats.active_seconds:.3f}" if stats.active_seconds > 0 else "—"
+        overall = "—"
+        if stats.active_seconds > 0:
+            overall_bitrate = megabytes * 8 / stats.active_seconds
+            overall = f"{overall_bitrate:.3f} Mb/s"
+            overall += recording_estimate(overall_bitrate, days)
         summary = (
             f"Avg visible bitrate  {bitrate}  ·  Avg FPS  {fps}\n"
             f"Frames  {stats.frame_count:,}  ·  I-frames  {stats.intra_count:,}\n"
-            f"MBs received  {megabytes:,.3f} ({overall} Mbps overall)"
+            f"Overall bitrate  {overall}\n"
+            f"MBs received  {megabytes:,.3f}"
         )
         if stats.unknown_sizes:
             summary += f"\nFrame sizes unavailable for {stats.unknown_sizes:,} frames"
@@ -732,6 +1010,11 @@ class CameraPanel(QGroupBox):
                         f"  ·  Video + metadata  {megabytes + metadata_mb:,.3f} MB")
         elif self.include_metadata.isChecked() and stats.frame_count:
             summary += "\nNo metadata track detected"
+        if self.include_audio.isChecked():
+            if stats.has_audio:
+                summary += f"\nAudio  {stats.audio_received / 1_000_000:,.3f} MB"
+            elif stats.frame_count:
+                summary += "\nNo audio track detected"
         self.summary.setText(summary)
 
     def snapshot_details(self):
@@ -748,7 +1031,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("RTSP Frame Graph")
-        self.resize(1100, 670)
+        self.resize(1100, 900)
         self.origin = None
         self.graph_session = 0
         self.next_plot = 0
@@ -757,6 +1040,23 @@ class MainWindow(QMainWindow):
         self.recording = None
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                                   "rtsp-frame-graph", parent=self)
+        self.saved_keyring_usernames = self.settings.value("cameras/keyringUsernames", {})
+        self.url_history = self.settings.value("cameras/urlHistory", [], type=list)
+        if not self.settings.contains("cameras/urlHistory"):
+            legacy_urls = []
+            for slot in ("a", "b"):
+                legacy_urls.append(self.settings.value(f"cameras/{slot}/url", "", type=str))
+                legacy_urls.extend(self.settings.value(f"cameras/{slot}/urlHistory", [], type=list))
+            self.url_history = list(dict.fromkeys(url for url in legacy_urls if url))
+            self.settings.setValue("cameras/urlHistory", self.url_history)
+        self.recording_days = QLineEdit()
+        self.recording_days.setValidator(QRegularExpressionValidator(
+            QRegularExpression("[1-9][0-9]{0,3}"), self.recording_days))
+        self.recording_days.setFixedWidth(self.recording_days.fontMetrics().horizontalAdvance("9999") + 20)
+        saved_days = self.settings.value("graph/recordingDays", 30, type=int)
+        self.recording_days.setText(str(saved_days if 1 <= saved_days <= 9999 else 30))
+        self.recording_days.setToolTip(
+            "Enter 1–9999 days to estimate storage in decimal GB for continuous video recording.")
         self.cameras = [Camera(), Camera()]
         self.graph = ComparisonGraph()
         self.panels = [
@@ -765,9 +1065,10 @@ class MainWindow(QMainWindow):
         ]
         self.graph.visible_bitrates_updated.connect(self.refresh_summaries)
         for index, panel in enumerate(self.panels):
-            self.graph.set_include_metadata(index, panel.include_metadata.isChecked())
-            panel.include_metadata.toggled.connect(
-                lambda enabled, index=index: self.set_include_metadata(index, enabled))
+            for kind, checkbox in (("metadata", panel.include_metadata), ("audio", panel.include_audio)):
+                self.graph.set_track(kind, index, checkbox.isChecked())
+                checkbox.toggled.connect(
+                    lambda enabled, index=index, kind=kind: self.set_track(kind, index, enabled))
         self.graph.update_plot(None, None, [camera.measurements for camera in self.cameras])
         controls = QHBoxLayout()
         for panel in self.panels:
@@ -809,6 +1110,12 @@ class MainWindow(QMainWindow):
             "interval between I-frames and uses 5 s until a period is measured.")
         exports.addWidget(bitrate_label)
         exports.addWidget(self.bitrate_period)
+        days_label = QLabel("Recording days")
+        days_label.setBuddy(self.recording_days)
+        self.recording_days.setAccessibleName(days_label.text())
+        self.recording_days.textChanged.connect(self.update_recording_days)
+        exports.addWidget(days_label)
+        exports.addWidget(self.recording_days)
         exports.addStretch()
         self.record_button = QPushButton("Start Recording…")
         self.record_button.clicked.connect(self.toggle_recording)
@@ -836,7 +1143,7 @@ class MainWindow(QMainWindow):
         self.next_plot = 0
         measurements = [camera.measurements for camera in self.cameras]
         for stats in measurements:
-            for history in (stats.frames, stats.rates, stats.metadata_sizes, stats.combined_rates):
+            for history in (stats.frames, stats.metadata_sizes, stats.audio_sizes, *stats.rate_histories):
                 history.clear()
         self.graph.update_plot(now, now, measurements)
 
@@ -881,13 +1188,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, 8000)
 
     def record_point(self, camera, when, *, frame_size=None, bitrate=None,
-                     metadata_size=None, combined_bitrate=None):
+                     metadata_size=None, combined_bitrate=None, audio_size=None):
         recording = self.recording
         if recording is None or self.origin is None or when < max(self.origin, recording.started):
             return
         try:
             recording.write(self.graph_session, camera, when - self.origin, frame_size, bitrate,
-                            metadata_size, combined_bitrate)
+                            metadata_size, combined_bitrate, audio_size)
         except OSError as error:
             self.stop_recording(error)
 
@@ -907,6 +1214,16 @@ class MainWindow(QMainWindow):
     def available_group_targets(targets):
         return [button for url, button in targets if url.text().strip() and button.isEnabled()]
 
+    def remember_url(self, url):
+        if self.url_history and self.url_history[0] == url:
+            return
+        if url in self.url_history:
+            self.url_history.remove(url)
+        self.url_history.insert(0, url)
+        self.settings.setValue("cameras/urlHistory", self.url_history)
+        for panel in self.panels:
+            panel.update_url_dropdown(self.url_history)
+
     def run_group_action(self, targets):
         for button in self.available_group_targets(targets):
             button.click()
@@ -919,22 +1236,35 @@ class MainWindow(QMainWindow):
         period = self.bitrate_period.currentData()
         self.settings.setValue("graph/bitratePeriod", "auto" if period is None else period)
 
-    def set_include_metadata(self, index, enabled):
+    def update_recording_days(self, text):
+        if self.recording_days.hasAcceptableInput():
+            self.settings.setValue("graph/recordingDays", int(text))
+        self.graph.draw_visible()
+
+    def set_track(self, kind, index, enabled):
         panel = self.panels[index]
-        self.settings.setValue(f"{panel.settings_key}/includeMetadata", enabled)
-        self.graph.set_include_metadata(index, enabled)
+        self.settings.setValue(f"{panel.settings_key}/include{kind.title()}", enabled)
+        self.graph.set_track(kind, index, enabled)
+
+    def handle_metadata(self, panel, packet):
+        if panel.metadata_view is not None:
+            panel.metadata_view.append_packet(packet)
+        if self.recording is not None and panel.include_metadata.isChecked():
+            self.record_point(panel.name, packet.when, metadata_size=packet.size / 1024)
 
     def tick(self):
         now = monotonic()
         for panel in self.panels:
-            on_frame = on_metadata = None
+            on_frame = on_metadata = on_audio = None
             if self.recording is not None:
                 on_frame = lambda frame, camera=panel.name: self.record_point(
                     camera, frame.when, frame_size=frame.size / 1024)
-                if panel.include_metadata.isChecked():
-                    on_metadata = lambda packet, camera=panel.name: self.record_point(
-                        camera, packet.when, metadata_size=packet.size / 1024)
-            panel.camera.tick(now, on_frame, on_metadata)
+                if panel.include_audio.isChecked():
+                    on_audio = lambda packet, camera=panel.name: self.record_point(
+                        camera, packet.when, audio_size=packet.size / 1024)
+            if panel.metadata_view is not None or (self.recording is not None and panel.include_metadata.isChecked()):
+                on_metadata = lambda packet, panel=panel: self.handle_metadata(panel, packet)
+            panel.camera.tick(now, on_frame, on_metadata, on_audio)
             panel.refresh()
         for button, targets in self.group_buttons.items():
             button.setEnabled(bool(self.available_group_targets(targets)))
@@ -968,6 +1298,8 @@ class MainWindow(QMainWindow):
             self.centralWidget().setEnabled(False)
             self.stop_recording()
             for panel in self.panels:
+                if panel.metadata_view is not None:
+                    panel.metadata_view.close()
                 panel.stop()
                 panel.thumbnail.close_converter()
         if any(camera.attempt is not None for camera in self.cameras):

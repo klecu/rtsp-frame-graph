@@ -28,14 +28,15 @@ def main():
             "--workpath", str(stage / "work"), "--specpath", str(stage),
         ]
         for distribution in ("av", "numpy", "PySide6", "PySide6-Essentials",
-                             "shiboken6", "pyqtgraph", "colorama"):
+                             "shiboken6", "pyqtgraph", "colorama", "keyring"):
             command.extend(("--copy-metadata", distribution))
         subprocess.run([*command, str(ROOT / "rtsp_frame_graph.py")], cwd=ROOT, check=True)
 
         (bundles / APP_NAME / "Read me.txt").write_text(
             "Extract the entire ZIP before running RTSP Frame Graph.exe.\n"
             "Enter the camera's RTSP address and credentials in the application.\n"
-            "The application saves each camera's last working URL and username locally.\n",
+            "The application saves each camera's last working URL and username locally.\n"
+            "Enable Remember password to save a working password in Windows Credential Locker.\n",
             encoding="utf-8",
         )
         archive = make_archive(str(stage / ARCHIVE_NAME), "zip", bundles, APP_NAME)

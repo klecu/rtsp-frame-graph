@@ -1,6 +1,6 @@
 # RTSP Frame Graph
 
-Version 1.2
+Version 1.3
 
 Monitor one RTSP camera, or compare two in a single graph. Each camera uses one PyAV connection for both analysis and its optional live preview.
 
@@ -28,13 +28,17 @@ The PyAV wheels provide the FFmpeg libraries used for capture. You can also laun
 
 Enter the RTSP URL and any credentials, then start either camera. Open **Live View** and select **Actual pixels (1:1)** to inspect a portion of the source at native resolution. Drag the image or use the scrollbars to move around it.
 
-Each camera remembers the URL and username from its last successful connection and prefills those fields on launch. If the camera requires a password, enter it again before starting.
+Each camera remembers its last successful URL and username. Both URL dropdowns share the same history. Select **Remember password** before connecting to save a working password in the OS credential store. The app looks up saved passwords by camera host, port, and username when the password field is blank. **Forget password** removes the saved entry. Supported stores are Windows Credential Locker, macOS Keychain, and Linux Secret Service.
 
 On Linux, these settings are stored outside the checkout in `$XDG_CONFIG_HOME/rtsp-frame-graph.ini`, which defaults to `~/.config/rtsp-frame-graph.ini`. Git also ignores that settings file if the configuration directory points inside the checkout.
 
 **MBs received** shows the total compressed video payload in decimal megabytes and the overall bitrate in Mbps over active capture time. Automatic reconnects preserve the totals. A manual **Start** or **Restart** resets that camera's totals.
 
-Turn on **Include metadata** for either camera to show metadata packet sizes as bars in KiB and add their payload to that camera's bitrate line. The app counts RTSP data tracks exposed by PyAV, including ONVIF metadata, throughout capture so the checkbox also applies to retained graph history. The stream URL must already request a data track. For example, some Axis profiles need `&analytics=polygon` appended to the URL. Bitrate measures demuxed payload and excludes transport overhead. While the checkbox is on, CSV recording also saves metadata packet sizes and combined bitrate in separate columns.
+The larger video track shows encoded frame sizes and video-only bitrate. **Metadata** and **Audio** show packet sizes in KiB on separate tracks below it. Drag the dividers to resize tracks. All tracks share the same timeline and camera colors. Uncheck a track for both cameras to hide it. Re-enabling a track shows its retained history.
+
+Click **Metadata ↗** beside either camera’s checkbox to open its live metadata window.
+
+The app measures demuxed payload, excluding transport overhead. Audio bars represent compressed packet sizes, not volume. The stream URL must request the relevant tracks. For example, some Axis profiles need `&analytics=polygon` appended to the URL for ONVIF metadata. CSV recording includes packet sizes for each enabled track and retains the combined video-plus-metadata bitrate column when metadata is enabled.
 
 The controls to the right of Camera B act on both configured camera slots. The graph retains 10 minutes of history and follows the latest 60 seconds by default. Drag horizontally to pan or use the scroll wheel to zoom the time axis. **Back to Live** restores automatic following. You can browse the retained data after stopping both cameras. Starting either camera from that state clears the plot and starts at zero elapsed time.
 
@@ -48,7 +52,7 @@ Decoding depends on the FFmpeg build linked to PyAV and on how the camera packet
 
 Download `RTSP-Frame-Graph-Windows-x64.zip` from the [latest release](https://github.com/klecu/rtsp-frame-graph/releases/latest), extract the entire ZIP, and launch `RTSP Frame Graph.exe`. The bundle includes Python, Qt, and FFmpeg.
 
-Run **Windows package** from the repository's **Actions** tab to build a ZIP for download from the run's artifacts. Pushing a version tag such as `v1.2` also builds the ZIP and attaches it to the matching GitHub Release.
+Run **Windows package** from the repository's **Actions** tab to build a ZIP for download from the run's artifacts. Pushing a version tag such as `v1.3` also builds the ZIP and attaches it to the matching GitHub Release.
 
 To build the ZIP with the same locked dependencies and x64 Python 3.12 as GitHub Actions, run the following from the source checkout in PowerShell.
 
